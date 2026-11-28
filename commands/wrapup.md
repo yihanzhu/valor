@@ -187,7 +187,7 @@ today), skip the reconciliation against priorities.
      If the destination is unknown and can't be pinned, register `--confirm-only`
      — that claim can only ever surface as a question, never as "not sent".
 5. Ask the user **with findings in hand**, not open-ended: "Found the Alex
-   message sent 14:59 in #data-eng — marking it sent. The #platform-ops
+   message sent 14:59 in #team-channel — marking it sent. The #other-channel
    question shows no send — still pending, or did it go somewhere else?"
    Only unverifiable drafts get an open question.
 6. For each confirmed/verified activity not already in the evidence store,
@@ -373,13 +373,13 @@ what tomorrow's briefing should see.
    its claim ref; narrative-only items don't:
    ```json
    [
-     {"text": "Pre-prod validation for the WRITE DAG", "claim_type": "github_pr",
-      "claim_id": "owner/repo#1411", "section": "pickup"},
-     {"text": "Send the #eng-ops NATS question", "claim_type": "slack",
-      "claim_id": "#eng-ops-review: NATS SG ingress", "section": "pickup"},
-     {"text": "Merged PR #1411 — closeout done", "claim_type": "github_pr",
-      "claim_id": "owner/repo#1411", "section": "done"},
-     {"text": "PR #1049 held by design until WRITE is in prod", "section": "held"}
+     {"text": "Staging validation for the export job", "claim_type": "github_pr",
+      "claim_id": "owner/repo#123", "section": "pickup"},
+     {"text": "Send the #team-channel question", "claim_type": "slack",
+      "claim_id": "#team-channel: ingress rule question", "section": "pickup"},
+     {"text": "Merged PR #123 — closeout done", "claim_type": "github_pr",
+      "claim_id": "owner/repo#123", "section": "done"},
+     {"text": "PR #456 held by design until the export job ships", "section": "held"}
    ]
    ```
 2. Put the freeform narrative (day summary, decisions in force, pattern flags
