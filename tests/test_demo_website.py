@@ -247,23 +247,39 @@ def test_sitemap_lists_the_demo_page():
 
 def test_every_absolute_self_url_uses_the_site_origin():
     """The site's canonical host is one value. A hand-typed URL on another host
-    (a parked domain, an old name) must fail here, not ship."""
+    (a parked domain, an old name, a lookalike) must fail here, not ship."""
     import re
+    from html.parser import HTMLParser
 
-    files = [SITE / "index.html", SITE / "demo.html", SITE / "sitemap.xml", SITE / "robots.txt"]
-    for f in files:
-        text = f.read_text()
-        for tag in ("canonical", "og:url"):
-            m = re.search(rf'(?:rel|property)="{tag}"[^>]*?(?:href|content)="([^"]+)"', text)
-            if f.suffix == ".html":
-                assert m, f"{f.name}: no {tag}"
-                assert m.group(1).startswith(SITE_ORIGIN + "/"), (f.name, tag, m.group(1))
-        for m in re.finditer(r'https?://valor[^\s"<>)]*', text):
-            assert m.group(0).startswith(SITE_ORIGIN), (f.name, m.group(0))
-        if f.suffix == ".html":
-            for prop in ('property="og:image"', 'name="twitter:image"'):
-                m = re.search(rf'{prop} content="([^"]+)"', text)
-                assert m and m.group(1).startswith(SITE_ORIGIN + "/"), (f.name, prop)
+    class Tags(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.tags = []
+
+        def handle_starttag(self, tag, attrs):
+            self.tags.append((tag, dict(attrs)))
+
+    def find(tags, tag, **want):
+        return [
+            a for t, a in tags
+            if t == tag and all(a.get(k) == v for k, v in want.items())
+        ]
+
+    for name, page in (("index.html", ""), ("demo.html", "demo")):
+        p = Tags()
+        p.feed((SITE / name).read_text())
+        expect = f"{SITE_ORIGIN}/{page}"
+        canon = find(p.tags, "link", rel="canonical")
+        assert len(canon) == 1 and canon[0].get("href") == expect, (name, canon)
+        og = find(p.tags, "meta", property="og:url")
+        assert len(og) == 1 and og[0].get("content") == expect, (name, og)
+        for attr, key in (("property", "og:image"), ("name", "twitter:image")):
+            m = find(p.tags, "meta", **{attr: key})
+            assert len(m) == 1 and m[0].get("content") == f"{SITE_ORIGIN}/og.svg", (name, key, m)
+
+    locs = set(re.findall(r"<loc>([^<]+)</loc>", (SITE / "sitemap.xml").read_text()))
+    assert locs == {f"{SITE_ORIGIN}/", f"{SITE_ORIGIN}/demo"}, locs
+    assert (SITE / "robots.txt").read_text().count("Sitemap:") == 1
     assert f"Sitemap: {SITE_ORIGIN}/sitemap.xml" in (SITE / "robots.txt").read_text()
     readme = (REPO / "README.md").read_text()
     assert f"]({SITE_ORIGIN}/demo)" in readme
