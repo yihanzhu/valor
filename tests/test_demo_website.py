@@ -20,6 +20,7 @@ DEMO = REPO / "examples" / "demo"
 CAPTURES = DEMO / "captures"
 BUILDER = DEMO / "build_transcripts.py"
 SITE = REPO / "website"
+SITE_ORIGIN = "https://valor.yihanzhu.com"  # the one canonical host for every self-URL
 TRANSCRIPTS = SITE / "demo" / "transcripts.json"
 CONSOLE = SITE / "demo" / "pr-console.html"
 PAGE = SITE / "demo.html"
@@ -241,7 +242,32 @@ def test_landing_page_no_longer_claims_invented_tickets():
 
 
 def test_sitemap_lists_the_demo_page():
-    assert "https://valor.sh/demo" in (SITE / "sitemap.xml").read_text()
+    assert f"{SITE_ORIGIN}/demo" in (SITE / "sitemap.xml").read_text()
+
+
+def test_every_absolute_self_url_uses_the_site_origin():
+    """The site's canonical host is one value. A hand-typed URL on another host
+    (a parked domain, an old name) must fail here, not ship."""
+    import re
+
+    files = [SITE / "index.html", SITE / "demo.html", SITE / "sitemap.xml", SITE / "robots.txt"]
+    for f in files:
+        text = f.read_text()
+        for tag in ("canonical", "og:url"):
+            m = re.search(rf'(?:rel|property)="{tag}"[^>]*?(?:href|content)="([^"]+)"', text)
+            if f.suffix == ".html":
+                assert m, f"{f.name}: no {tag}"
+                assert m.group(1).startswith(SITE_ORIGIN + "/"), (f.name, tag, m.group(1))
+        for m in re.finditer(r'https?://valor[^\s"<>)]*', text):
+            assert m.group(0).startswith(SITE_ORIGIN), (f.name, m.group(0))
+        if f.suffix == ".html":
+            for prop in ('property="og:image"', 'name="twitter:image"'):
+                m = re.search(rf'{prop} content="([^"]+)"', text)
+                assert m and m.group(1).startswith(SITE_ORIGIN + "/"), (f.name, prop)
+    assert f"Sitemap: {SITE_ORIGIN}/sitemap.xml" in (SITE / "robots.txt").read_text()
+    readme = (REPO / "README.md").read_text()
+    assert f"]({SITE_ORIGIN}/demo)" in readme
+    assert "valor.sh" not in readme
 
 
 # --- claim accuracy ------------------------------------------------------
