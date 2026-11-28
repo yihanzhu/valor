@@ -22,13 +22,7 @@ source .venv/bin/activate
 python3 -m pip install -r requirements-dev.txt
 ```
 
-Run checks before opening a PR:
-
-```bash
-python3 -m pytest -q
-python3 -m compileall src tests scripts examples
-ruff check src tests scripts examples
-```
+Run `scripts/verify.sh` before opening a PR. It runs every CI check in CI order.
 
 ### Company-info hygiene (required)
 

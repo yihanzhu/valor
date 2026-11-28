@@ -171,7 +171,9 @@ def test_demo_page_harness_exists_and_runs_in_ci():
     harness = REPO / "scripts" / "check_demo_page.mjs"
     assert harness.exists()
     workflow = (REPO / ".github" / "workflows" / "tests.yml").read_text()
-    assert "node scripts/check_demo_page.mjs" in workflow
+    assert "scripts/verify.sh" in workflow
+    verify = (REPO / "scripts" / "verify.sh").read_text()
+    assert "node scripts/check_demo_page.mjs" in verify
 
 
 def test_session_graph_is_navigable(transcripts):
