@@ -336,8 +336,8 @@ Use `context.briefing_meta.tone_tier` (pre-computed from briefing count):
   action matters. E.g., "Cross-team PR reviews build Leadership visibility --
   senior engineers are expected to review beyond their direct scope."
 - **developing:** Concise nudges with data. E.g., "Cross-team review
-  ratio: 10% (target: 25%). Sarah's #892 is a good candidate."
-- **established:** Data only. E.g., "Cross-team: 10/25%. #892 available."
+  ratio: 10% (target: 25%). Sam's #123 is a good candidate."
+- **established:** Data only. E.g., "Cross-team: 10/25%. #123 available."
 
 ### 5.5 Project Focus (filter to the current project — run before Priorities)
 
@@ -868,7 +868,7 @@ with a specific statement describing what they did:
 python3 ~/.valor/evidence_cli.py add \
     --activity pr_review_cross_team \
     --competency collaboration \
-    --statement "Reviewed cross-team PR #892 from Sarah -- flagged missing error handling in retry logic" \
+    --statement "Reviewed cross-team PR #123 from Sarah -- flagged missing error handling in retry logic" \
     --agent valor-morning-briefing
 ```
 

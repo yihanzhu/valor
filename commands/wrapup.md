@@ -412,7 +412,7 @@ python3 ~/.valor/evidence_cli.py add \
   --date $(date +%Y-%m-%d)
 ```
 
-**Good example:** "Wrap-up: shipped PR #1025 boundary fix, 2 carry-forward
+**Good example:** "Wrap-up: shipped PR #123 boundary fix, 2 carry-forward
 items (pipeline test, design doc draft). Competency focus: subject_matter."
 
 **Bad example:** "Completed evening wrap-up."

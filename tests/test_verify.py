@@ -171,7 +171,7 @@ def test_github_merged_auto_resolves(verify_db, monkeypatch):
     verify, _, _ = verify_db
     monkeypatch.setattr(verify, "gh_available", lambda: True)
     monkeypatch.setattr(verify, "_run_gh", lambda args: {
-        "state": "MERGED", "title": "rollback DAG", "url": "http://x", "mergedAt": "t"})
+        "state": "MERGED", "title": "rollback job", "url": "http://x", "mergedAt": "t"})
     r = verify.check_artifact("github_pr", "ExampleOrg/repo#123", now=T0)
     assert r["action"] == "checked" and r["verdict"] == "resolved"
     assert r["detail"]["state"] == "MERGED"
