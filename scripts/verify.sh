@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run every check CI runs, in CI order. CI's test job calls this script, so the
-# step list lives here only. Run from anywhere: ./scripts/verify.sh
+# Run the checks the CI test job runs, in CI order, plus a local hygiene scan.
+# CI's test job calls this script, so the step list lives here only. Run from anywhere: ./scripts/verify.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,6 +19,6 @@ step "Check version sync"
 step "Check the demo page's chat actually answers"
 node scripts/check_demo_page.mjs
 step "Scan tracked files for company info"
-"$PY" scripts/check_hygiene.py --mode tree
+"$PY" scripts/check_hygiene.py --mode tree --redact
 
 printf '\nAll checks passed.\n'

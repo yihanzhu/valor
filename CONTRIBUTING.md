@@ -22,7 +22,7 @@ source .venv/bin/activate
 python3 -m pip install -r requirements-dev.txt
 ```
 
-Run `scripts/verify.sh` before opening a PR. It runs every CI check in CI order.
+Run `scripts/verify.sh` before opening a PR. It runs the CI test-job checks in CI order (needs Node.js for the demo-page check) and a local hygiene scan.
 
 ### Company-info hygiene (required)
 
