@@ -62,8 +62,10 @@ All commands print JSON to stdout.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -216,11 +218,34 @@ def canonical_identifier(claim_type: str, identifier: str) -> str:
     if claim_type == "github_pr":
         owner = _read_state().get("github_owner", "")
         repo_spec, num = _parse_pr_identifier(ident, owner)
+        if num and not repo_spec:
+            # A bare number means "this repository" (that is where `gh pr view`
+            # looks it up), so key it by that repository: PR 7 of two repos must
+            # not share one verdict. Outside a GitHub checkout it stays '#N'.
+            repo_spec = _current_repo()
         if num:
             return f"{repo_spec}#{num}" if repo_spec else f"#{num}"
     elif claim_type == "jira" and _JIRA_KEY_RE.match(ident):
         return ident.upper()
     return ident
+
+
+@functools.lru_cache(maxsize=16)
+def _repo_of(cwd: str) -> str:
+    """'owner/repo' from the origin remote of the checkout at `cwd`, else ''."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", cwd, "config", "--get", "remote.origin.url"],
+            capture_output=True, text=True, timeout=5, check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", out)
+    return m.group(1) if m else ""
+
+
+def _current_repo() -> str:
+    return _repo_of(os.getcwd())
 
 
 def normalize_identifier(claim_type: str, identifier: str) -> str:
@@ -439,6 +464,10 @@ def _run_gh(args: list[str]) -> dict | None:
         return None
 
 
+def _norm_expect(expect_state: str | None) -> str | None:
+    return (expect_state or "").strip().lower() or None
+
+
 def check_github_pr(identifier: str, expect_state: str | None = None) -> dict:
     """Resolve a GitHub PR claim via `gh`.
 
@@ -548,8 +577,12 @@ def record_result(
     increment: int = 1,
     reason: str | None = None,
     by: str = "user",
+    expect_state=None,
 ) -> dict:
     """Persist a verdict and advance the state machine. Returns the new state.
+
+    `expect_state` (github_pr, by="gh" only) records which PR state the verdict
+    was judged against, so a cached verdict is reused only for the same question.
 
     State machine (cumulative counters -- locked decision #3):
       resolved   -> verified=1, clear counters, stamp resolved_at, unfreeze.
@@ -651,6 +684,8 @@ def record_result(
             resolved_at, first_seen, created_at, now_iso, "{}",
         ),
     )
+    if by == "gh" and claim_type in AUTO_TYPES:
+        _merge_metadata(conn, chash, {"expect_state": _norm_expect(expect_state)})
     if result == "dropped":
         if (existing or {}).get("last_verdict") != "dropped":
             # A fresh drop: carry-write shows it once (dropped_rendered_on unset).
@@ -719,10 +754,17 @@ def check_artifact(
     ttl = ttl_hours_for(claim_type, (existing or {}).get("last_verdict"))
     base["ttl_hours"] = ttl
 
+    # A cached verdict answers ONE question. A `gh` verdict judged against another
+    # expected PR state ("open" vs "merged") must not be reused for this request.
+    want = _norm_expect(expect_state) if claim_type in AUTO_TYPES else None
+    same_question = (claim_type not in AUTO_TYPES) or (meta.get("expect_state") == want)
+
     # A drop is the user's decision (or a PR closed unmerged), not a reading
     # that goes stale: trust it forever. Re-checking would let `gh` or a lookup
-    # quietly reopen a claim the user already dismissed.
-    if existing and existing.get("last_verdict") == "dropped":
+    # quietly reopen a claim the user already dismissed. (A drop `gh` made while
+    # judging a different expected state is not the user's decision.)
+    if existing and existing.get("last_verdict") == "dropped" and (
+            same_question or meta.get("dropped_by") != "gh"):
         return {
             **base,
             "status": "dropped",
@@ -737,7 +779,7 @@ def check_artifact(
 
     # Is the cached verdict still fresh?
     fresh = False
-    if existing and existing.get("last_verdict") in ("resolved", "unresolved"):
+    if existing and same_question and existing.get("last_verdict") in ("resolved", "unresolved"):
         last_dt = _parse_iso(existing.get("last_checked"))
         if last_dt is not None and (now_dt - last_dt) < timedelta(hours=ttl):
             fresh = True
@@ -776,7 +818,8 @@ def check_artifact(
         gh_result = check_github_pr(identifier, expect_state=expect_state)
         verdict = gh_result["verdict"]
         recorded = record_result(claim_type, identifier, verdict, now=now,
-                                 reason=gh_result["detail"].get("reason"), by="gh")
+                                 reason=gh_result["detail"].get("reason"), by="gh",
+                                 expect_state=expect_state)
         # Only a definitive verdict (resolved/unresolved/dropped) counts as "checked".
         # An unverified verdict means the lookup couldn't confirm anything (gh
         # missing, lookup error, no PR number); demote to a needs_lookup so the
@@ -914,7 +957,10 @@ def register_claim(
     canonical = canonical_identifier(claim_type, identifier)
 
     if claim_type == "github_pr":
-        repo_spec, num = _parse_pr_identifier(canonical, _read_state().get("github_owner", ""))
+        # Parse what the caller TYPED: a bare number is refused even when the
+        # current checkout would let canonical_identifier resolve it.
+        repo_spec, num = _parse_pr_identifier(re.sub(r"\s+", " ", identifier.strip()),
+                                              _read_state().get("github_owner", ""))
         if not num or not repo_spec:
             raise ValueError(
                 "github_pr claims must use 'owner/repo#N' (a bare PR number forks "
@@ -1045,6 +1091,13 @@ def reconcile(*, auto: bool = True, now: datetime | None = None) -> dict:
     With auto=True, stale github_pr claims are checked via `gh` inline.
     """
     now_dt = _now(now)
+    if not verification_enabled():
+        # Switched off: no healing, no surfacing bookkeeping, no `gh` calls.
+        return {
+            "generated_at": now_dt.isoformat(), "enabled": False, "healed": [],
+            "fresh": [], "stale_needs_check": [], "unverifiable": [],
+            "summary": {"fresh": 0, "stale_needs_check": 0, "unverifiable": 0, "healed": 0},
+        }
     conn = get_conn()
     ensure_table(conn)
     healed = _heal_fragments(conn)

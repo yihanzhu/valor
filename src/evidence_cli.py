@@ -404,6 +404,10 @@ def cmd_list(args: argparse.Namespace) -> None:
     conditions: list[str] = []
     params: list = []
 
+    if getattr(args, "today", False):
+        # Exactly today (local calendar day). `--days 1` also returns yesterday.
+        conditions.append("date = ?")
+        params.append(datetime.now().astimezone().date().isoformat())
     if args.days:
         # Cut off in the user's LOCAL calendar, matching cmd_add/cmd_stats/
         # cmd_context (all local). SQLite's date('now',...) is UTC, which near
@@ -611,6 +615,9 @@ def cmd_export(args: argparse.Namespace) -> None:
     conditions: list[str] = []
     params: list = []
 
+    if getattr(args, "today", False):
+        conditions.append("date = ?")
+        params.append(datetime.now().astimezone().date().isoformat())
     if getattr(args, "days", None):
         # Local-calendar cutoff (see cmd_list): keep --days consistent with the
         # local day used by cmd_add, not SQLite's UTC date('now', ...).
@@ -1797,7 +1804,9 @@ def main() -> None:
 
     p_list = sub.add_parser("list", help="List evidence entries")
     p_list.add_argument("--days", type=int, default=None,
-                        help="Show entries from the last N days")
+                        help="Show entries from the last N days (N=1 includes yesterday)")
+    p_list.add_argument("--today", action="store_true",
+                        help="Only today's entries (local calendar day)")
     p_list.add_argument("--from", dest="from_date", type=parse_ymd_date, default=None,
                         help="Start date (YYYY-MM-DD, inclusive)")
     p_list.add_argument("--to", dest="to_date", type=parse_ymd_date, default=None,
@@ -1815,6 +1824,8 @@ def main() -> None:
     p_export.add_argument("--format", choices=["json", "markdown"], default="json")
     p_export.add_argument("--days", type=int, default=None,
                           help="Export entries from the last N days")
+    p_export.add_argument("--today", action="store_true",
+                          help="Only today's entries (local calendar day)")
     p_export.add_argument("--from", dest="from_date", type=parse_ymd_date, default=None,
                           help="Start date (YYYY-MM-DD, inclusive)")
     p_export.add_argument("--to", dest="to_date", type=parse_ymd_date, default=None,
