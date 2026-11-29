@@ -293,7 +293,7 @@ def _seed(home, *extra):
                            "--max-evidence", "3", *extra], capture_output=True, text=True, cwd=REPO)
 
 
-@pytest.mark.parametrize("touch", ["framework", "state", "evidence", "demo-folder"])
+@pytest.mark.parametrize("touch", ["framework", "state", "planning", "carry-forward", "evidence", "demo-folder"])
 def test_a_profile_with_the_users_own_data_is_never_overwritten_without_force(tmp_path, touch):
     home = tmp_path / "work"
     _fresh_install(home)
@@ -306,6 +306,14 @@ def test_a_profile_with_the_users_own_data_is_never_overwritten_without_force(tm
         state["current_level"] = "L5"
         (valor / "state.json").write_text(json.dumps(state))
         keep = valor / "state.json"
+    elif touch == "planning":
+        state = json.loads((valor / "state.json").read_text())
+        state["planning"]["workday_start"] = "10:00"
+        (valor / "state.json").write_text(json.dumps(state))
+        keep = valor / "state.json"
+    elif touch == "carry-forward":
+        (valor / "carry-forward" / "2026-06-09.md").write_text("my note\n")
+        keep = valor / "carry-forward" / "2026-06-09.md"
     elif touch == "evidence":
         (valor / "evidence.sqlite").write_bytes(b"")
         keep = valor / "evidence.sqlite"
@@ -315,6 +323,7 @@ def test_a_profile_with_the_users_own_data_is_never_overwritten_without_force(tm
     before = keep.read_bytes() if keep.is_file() else None
     r = _seed(home)
     assert r.returncode != 0 and "--force" in (r.stdout + r.stderr)
+    assert "rm -rf" not in (r.stdout + r.stderr)
     if before is not None:
         assert keep.read_bytes() == before
     assert "BEGIN VALOR DEMO MODE" not in (home / ".claude" / "CLAUDE.md").read_text()

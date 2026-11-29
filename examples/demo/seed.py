@@ -105,16 +105,30 @@ def resolve_target(raw: str, force: bool) -> Path:
     valor = target / ".valor"
     if valor.exists() and not force and not _only_installer_files(valor):
         sys.exit(
-            f"{valor} already holds a profile (an evidence database, a demo folder, or "
-            f"a customised state/framework). Re-seed with --force, or start clean with: "
-            f"rm -rf {target}"
+            f"{valor} already holds a profile (evidence, a demo folder, notes, or a "
+            f"customised state/framework), so it was left untouched. Seed a fresh "
+            f"directory instead (e.g. ~/valor-demo), or pass --force to replace the "
+            f"demo profile in {target}."
         )
     return target
+
+
+def _fresh_state() -> dict:
+    """The state.json a fresh install holds, from the CLI's own defaults."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("evidence_cli_defaults", CLI)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod._migrate_state_in_memory({})
 
 
 def _only_installer_files(valor: Path) -> bool:
     """True when .valor has nothing the user or an earlier seed put there."""
     if (valor / "evidence.sqlite").exists() or (valor / "demo").exists():
+        return False
+    carry = valor / "carry-forward"
+    if carry.is_dir() and any(carry.iterdir()):
         return False
     framework = valor / "career_framework.md"
     template = REPO / "src" / "career_framework.md"
@@ -128,14 +142,14 @@ def _only_installer_files(valor: Path) -> bool:
             return False
         if not isinstance(state, dict):
             return False
-        one_on_one = state.get("one_on_one") if isinstance(state.get("one_on_one"), dict) else {}
-        untouched = (
-            not state.get("current_level") and not state.get("target_level")
-            and not state.get("github_owner") and not state.get("jira_projects")
-            and not state.get("briefing_count") and not one_on_one.get("doc")
-            and not state.get("manager")
-        )
-        if not untouched:
+        # Equal to a fresh install apart from what the installer itself stamps.
+        fresh = _fresh_state()
+        for key in ("installed_version", "installed_at"):
+            state.pop(key, None)
+        for d in (state, fresh):
+            if isinstance(d.get("integrations"), dict):
+                d["integrations"].pop("github", None)  # detected at install time
+        if state != fresh:
             return False
     return True
 
