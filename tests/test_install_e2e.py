@@ -4,6 +4,7 @@ temp dir, per target. Covers the generated wrappers (D6), missing-marker safety
 `--clone` is deliberately not exercised (it needs the network)."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -470,10 +471,10 @@ def test_a_rule_source_without_a_final_newline_does_not_report_drift(repo_copy, 
 @pytest.mark.parametrize("target,rel", RULE_FILES)
 def test_a_content_changing_rewrite_keeps_the_existing_mode(home, target, rel):
     f = _seed(home, rel, f"mine\n{MARK_S}\nstale\n{MARK_E}\n")
-    f.chmod(0o600)
+    f.chmod(0o640)  # differs from mkstemp's 0600, so a lost copymode shows
     assert sh(["--target", target], home).returncode == 0
     assert "stale" not in f.read_text()
-    assert (f.stat().st_mode & 0o777) == 0o600
+    assert (f.stat().st_mode & 0o777) == 0o640
 
 
 @pytest.mark.parametrize("target,rel", RULE_FILES)
@@ -490,11 +491,13 @@ def test_a_read_only_host_folder_stops_target_all_before_any_write(home):
     codex = home / ".codex"
     codex.mkdir()
     codex.chmod(0o555)
+    if os.access(codex, os.W_OK):
+        codex.chmod(0o755)
+        pytest.skip("running as a user that ignores directory permissions")
     try:
         r = sh([], home)
     finally:
         codex.chmod(0o755)
-    if r.returncode == 0:
-        pytest.skip("running as a user that ignores directory permissions")
+    assert r.returncode != 0
     assert "not writable" in r.stderr
     assert not (home / ".valor").exists() and not (home / ".claude").exists()
