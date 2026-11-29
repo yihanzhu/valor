@@ -56,7 +56,7 @@ def test_prep_command_exists_and_references_evidence():
     assert "evidence_cli.py" in text
     assert "weekly-summary-list" in text
     assert "career_framework.md" in text
-    assert "one_on_one_prep" in text
+    assert "routine-done --slot prep" in text
 
 
 def test_reflection_command_is_evidence_driven_and_flags_uncertainty():

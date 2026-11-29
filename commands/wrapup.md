@@ -404,8 +404,7 @@ After presenting the wrap-up, record it with a **specific** statement
 summarizing the day's key outcomes:
 
 ```bash
-python3 ~/.valor/evidence_cli.py add \
-  --activity wrapup_completed \
+python3 ~/.valor/evidence_cli.py routine-done --slot wrapup \
   --competency autonomy_scope \
   --statement "Wrap-up: [top accomplishment], [N carry-forward items]. Competency focus: [strongest area today]." \
   --agent valor-evening-wrapup \

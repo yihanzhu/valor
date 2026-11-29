@@ -259,8 +259,7 @@ that summarizes this week's key outcomes -- not a generic "completed
 reflection" phrase.
 
 ```bash
-python3 ~/.valor/evidence_cli.py add \
-  --activity weekly_reflection_completed \
+python3 ~/.valor/evidence_cli.py routine-done --slot weekly \
   --competency autonomy_scope \
   --statement "Weekly reflection: [top shipped item], [strongest competency with count], gap in [weakest competency]. Focus next week: [specific action]." \
   --agent valor-weekly-reflection
