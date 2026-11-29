@@ -279,3 +279,54 @@ def test_seeding_right_after_install_works_and_a_second_seed_needs_force(tmp_pat
     forced = subprocess.run([sys.executable, str(SEED), str(home), "--date", DEMO_DAY,
                              "--max-evidence", "3", "--force"], capture_output=True, text=True, cwd=REPO)
     assert forced.returncode == 0, forced.stdout + forced.stderr
+
+
+def _fresh_install(home):
+    home.mkdir(exist_ok=True)
+    inst = subprocess.run(["bash", str(REPO / "install.sh"), "--target", "claude-code"],
+                          env=_documented_env(home), capture_output=True, text=True, cwd=REPO)
+    assert inst.returncode == 0, inst.stdout + inst.stderr
+
+
+def _seed(home, *extra):
+    return subprocess.run([sys.executable, str(SEED), str(home), "--date", DEMO_DAY,
+                           "--max-evidence", "3", *extra], capture_output=True, text=True, cwd=REPO)
+
+
+@pytest.mark.parametrize("touch", ["framework", "state", "evidence", "demo-folder"])
+def test_a_profile_with_the_users_own_data_is_never_overwritten_without_force(tmp_path, touch):
+    home = tmp_path / "work"
+    _fresh_install(home)
+    valor = home / ".valor"
+    if touch == "framework":
+        (valor / "career_framework.md").write_text("MY OWN FRAMEWORK\n")
+        keep = valor / "career_framework.md"
+    elif touch == "state":
+        state = json.loads((valor / "state.json").read_text())
+        state["current_level"] = "L5"
+        (valor / "state.json").write_text(json.dumps(state))
+        keep = valor / "state.json"
+    elif touch == "evidence":
+        (valor / "evidence.sqlite").write_bytes(b"")
+        keep = valor / "evidence.sqlite"
+    else:
+        (valor / "demo").mkdir()
+        keep = valor / "demo"
+    before = keep.read_bytes() if keep.is_file() else None
+    r = _seed(home)
+    assert r.returncode != 0 and "--force" in (r.stdout + r.stderr)
+    if before is not None:
+        assert keep.read_bytes() == before
+    assert "BEGIN VALOR DEMO MODE" not in (home / ".claude" / "CLAUDE.md").read_text()
+
+
+def test_force_really_reseeds_and_replaces_the_demo_block_once(tmp_path):
+    home = tmp_path / "valor-demo"
+    _fresh_install(home)
+    assert _seed(home).returncode == 0
+    state = json.loads((home / ".valor" / "state.json").read_text())
+    (home / ".valor" / "state.json").write_text(json.dumps({**state, "briefing_count": 99}))
+    forced = _seed(home, "--force")
+    assert forced.returncode == 0, forced.stdout + forced.stderr
+    assert json.loads((home / ".valor" / "state.json").read_text())["briefing_count"] != 99
+    assert (home / ".claude" / "CLAUDE.md").read_text().count("BEGIN VALOR DEMO MODE") == 1

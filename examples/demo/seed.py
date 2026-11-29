@@ -100,16 +100,44 @@ def resolve_target(raw: str, force: bool) -> Path:
         )
     if target in real_home.parents or target == Path(target.anchor):
         sys.exit(f"refusing to seed into {target}: pick a dedicated directory.")
-    # A .valor that only holds what `install.sh` wrote (no evidence database and
-    # no demo folder yet) is the documented first run, not an existing profile.
+    # A .valor that only holds what `install.sh` wrote (templates, untouched
+    # state) is the documented first run. Anything else is somebody's profile.
     valor = target / ".valor"
-    seeded = (valor / "evidence.sqlite").exists() or (valor / "demo").exists()
-    if seeded and not force:
+    if valor.exists() and not force and not _only_installer_files(valor):
         sys.exit(
-            f"{valor} already holds a seeded profile. Re-seed with --force, "
-            f"or start clean with: rm -rf {target}"
+            f"{valor} already holds a profile (an evidence database, a demo folder, or "
+            f"a customised state/framework). Re-seed with --force, or start clean with: "
+            f"rm -rf {target}"
         )
     return target
+
+
+def _only_installer_files(valor: Path) -> bool:
+    """True when .valor has nothing the user or an earlier seed put there."""
+    if (valor / "evidence.sqlite").exists() or (valor / "demo").exists():
+        return False
+    framework = valor / "career_framework.md"
+    template = REPO / "src" / "career_framework.md"
+    if framework.exists() and framework.read_bytes() != template.read_bytes():
+        return False
+    state_file = valor / "state.json"
+    if state_file.exists():
+        try:
+            state = json.loads(state_file.read_text())
+        except ValueError:
+            return False
+        if not isinstance(state, dict):
+            return False
+        one_on_one = state.get("one_on_one") if isinstance(state.get("one_on_one"), dict) else {}
+        untouched = (
+            not state.get("current_level") and not state.get("target_level")
+            and not state.get("github_owner") and not state.get("jira_projects")
+            and not state.get("briefing_count") and not one_on_one.get("doc")
+            and not state.get("manager")
+        )
+        if not untouched:
+            return False
+    return True
 
 
 # --------------------------------------------------------------------------
