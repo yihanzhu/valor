@@ -920,13 +920,15 @@ def _migrate_state_in_memory(state: dict) -> dict:
     return state
 
 
-def _quarantine_corrupt_state(state_path: Path) -> None:
+def _quarantine_corrupt_state(state_path: Path) -> bool:
     """Move a corrupt state.json aside (timestamped) instead of overwriting it.
 
     A subsequent write would otherwise persist all-defaults over the user's
     profile. Renaming preserves the data for hand-recovery AND removes the file
     from the read path, so it is never re-quarantined. Best-effort: a failed
-    move must not crash the caller, which still needs a usable state.
+    move must not crash the caller, which still needs a usable state. Returns
+    True when it moved the file; False when the file was repaired (or vanished)
+    in the meantime, so the caller must read it again.
     """
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = state_path.with_name(f"{state_path.name}.corrupt-{stamp}")
@@ -936,9 +938,9 @@ def _quarantine_corrupt_state(state_path: Path) -> None:
         with _state_lock():
             try:
                 json.loads(state_path.read_text())
-                return
+                return False
             except OSError:
-                return
+                return False
             except ValueError:
                 pass
             state_path.replace(backup)
@@ -947,28 +949,35 @@ def _quarantine_corrupt_state(state_path: Path) -> None:
             f"{backup.name} and starting from a fresh default.",
             file=sys.stderr,
         )
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _read_state() -> dict:
     state_path = VALOR_HOME / "state.json"
-    try:
-        raw = state_path.read_text()
-    except OSError:
-        # Genuinely missing/unreadable -> start clean. cmd_context runs at every
-        # session start, so a hard crash here would brick the whole agent rule.
-        return _migrate_state_in_memory({})
-    try:
-        state = json.loads(raw)
-        if not isinstance(state, dict):
-            state = {}
-    except json.JSONDecodeError:
-        # The file exists but is corrupt. Atomic writes (_write_state) make a
-        # torn read impossible, so this is real on-disk damage. Returning {} and
-        # letting the next write persist all-defaults would SILENTLY destroy the
-        # user's profile -- quarantine the file first so nothing is lost.
-        _quarantine_corrupt_state(state_path)
+    for attempt in range(3):
+        try:
+            raw = state_path.read_text()
+        except OSError:
+            # Genuinely missing/unreadable -> start clean. cmd_context runs at every
+            # session start, so a hard crash here would brick the whole agent rule.
+            return _migrate_state_in_memory({})
+        try:
+            state = json.loads(raw)
+            if not isinstance(state, dict):
+                state = {}
+            break
+        except json.JSONDecodeError:
+            # The file exists but is corrupt. Atomic writes (_write_state) make a
+            # torn read impossible, so this is real on-disk damage. Returning {} and
+            # letting the next write persist all-defaults would SILENTLY destroy the
+            # user's profile -- quarantine the file first so nothing is lost.
+            if _quarantine_corrupt_state(state_path):
+                state = {}
+                break
+            # Not moved: a writer repaired (or removed) it since we read it. Read again.
+    else:
         state = {}
     return _migrate_state_in_memory(state)
 
@@ -1427,7 +1436,13 @@ def cmd_state_set(args: argparse.Namespace) -> None:
                               f"{val} only increments numbers", file=sys.stderr)
                         sys.exit(1)
                     existing = parent.get(leaf, 0)
-                    if isinstance(existing, bool) or not isinstance(existing, (int, float)):
+                    if isinstance(existing, (bool, list, dict)):
+                        # Never turn a list/object/switch into a counter: that would
+                        # silently destroy user data (priorities, rules, an opt-out).
+                        print(f"Error: state-set {key} is a {_type_name(existing)}, not a number; "
+                              f"{val} only increments numbers (nothing was changed).", file=sys.stderr)
+                        sys.exit(1)
+                    if not isinstance(existing, (int, float)):
                         print(f"Warning: '{key}' is {type(existing).__name__}, not numeric. "
                               f"Resetting to {delta}.", file=sys.stderr)
                         existing = 0

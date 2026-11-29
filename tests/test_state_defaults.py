@@ -322,7 +322,7 @@ def test_quarantine_leaves_a_file_a_writer_has_already_repaired(home):
 def test_quarantine_inside_a_locked_writer_does_not_deadlock(home):
     (home / "state.json").write_text("{ not json")
     done = []
-    t = threading.Thread(target=lambda: (cli.update_state(lambda s: s.update(x=1)), done.append(1)))
+    t = threading.Thread(target=lambda: (cli.update_state(lambda s: s.update(x=1)), done.append(1)), daemon=True)
     t.start()
     t.join(10)
     assert done, "update_state deadlocked on a corrupt file"
@@ -361,3 +361,39 @@ def test_every_documented_state_set_call_passes_its_type_check():
             cli._check_type(default, value, key)
             checked += 1
     assert checked >= 5
+
+
+def test_increment_never_turns_unknown_data_into_a_counter(home):
+    run_set("today_priorities", '["a", "b"]')
+    with pytest.raises(SystemExit):
+        run_set("today_priorities", "+1")
+    assert state_of(home)["today_priorities"] == ["a", "b"]
+
+
+def test_a_reader_that_loses_the_quarantine_race_reads_the_repaired_file(home, monkeypatch):
+    path = home / "state.json"
+    path.write_text("{ not json")
+    real_read = Path.read_text
+    calls = {"n": 0}
+
+    def flaky(self, *a, **k):
+        if self == path and calls["n"] == 0:
+            calls["n"] += 1
+            return "{ not json"  # the stale bytes this reader saw
+        return real_read(self, *a, **k)
+
+    # a writer repaired the file before the reader's quarantine ran
+    path.write_text(json.dumps({"my_note": "repaired", "planning": {"calendar_auto_write": False}}))
+    monkeypatch.setattr(Path, "read_text", flaky)
+    s = cli._read_state()
+    assert s["my_note"] == "repaired" and s["planning"]["calendar_auto_write"] is False
+    assert not list(home.glob("state.json.corrupt-*"))
+
+
+def test_documented_partial_writes_use_merge():
+    """Replacing planning / one_on_one / project_focus drops fields the caller did
+    not list (e.g. edit_lessons, meeting_catalog): every documented write merges."""
+    for path in [*REPO.glob("commands/*.md"), REPO / "README.md"]:
+        text = path.read_text().replace("\\\n", " ")
+        for m in re.finditer(r"state-set( --merge)? (planning|one_on_one|project_focus) '", text):
+            assert m.group(1), f"{path.name}: state-set {m.group(2)} without --merge"

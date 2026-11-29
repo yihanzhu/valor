@@ -297,7 +297,7 @@ un-share anything. Offer:
 Save the answers in one call (the references are local-only, never committed):
 
 ```bash
-python3 ~/.valor/evidence_cli.py state-set one_on_one '{"doc":"<link or name>","format_notes":"","write_mode":"off","staging_doc":"","edit_lessons":[]}'
+python3 ~/.valor/evidence_cli.py state-set --merge one_on_one '{"doc":"<link or name>","format_notes":"","write_mode":"off","staging_doc":"","edit_lessons":[]}'
 ```
 
 If they skip the doc, leave it empty and don't ask about write-back -- prep
@@ -376,7 +376,7 @@ schedules:
    a project sync)." Keep the mapping as title-fragment → project name.
 3. Save it (enabled, meeting-derived, flips the day after each sync):
    ```bash
-   python3 ~/.valor/evidence_cli.py state-set project_focus \
+   python3 ~/.valor/evidence_cli.py state-set --merge project_focus \
      '{"enabled": true, "mode": "meeting_derived", "flip": "after_sync", "current": "", "syncs": [{"project": "Project A", "match": "Project A Sync"}, {"project": "Project B", "match": "Project B Sync"}], "auto_sync_prep": false, "parked_projects": [], "meeting_catalog": []}'
    ```
    If the user already has `project_focus.auto_sync_prep` set, carry that value

@@ -106,7 +106,7 @@ drafted **in the format the user already uses** -- not Valor's generic layout.
 
 1. Read the doc reference from `state.one_on_one.doc` (a Google Doc link/id or
    name). If unset, ask once ("What's your 1:1 doc? paste the link") and store:
-   `python3 ~/.valor/evidence_cli.py state-set one_on_one '{"doc":"<ref>","format_notes":"","write_mode":"off","staging_doc":"","edit_lessons":[]}'`
+   `python3 ~/.valor/evidence_cli.py state-set --merge one_on_one '{"doc":"<ref>","format_notes":"","write_mode":"off","staging_doc":"","edit_lessons":[]}'`
    (`state-set` replaces the whole object, so carry over any existing
    `write_mode`/`staging_doc`/`edit_lessons` instead of resetting them).
 2. Discover a docs-read capability (a Drive/Docs MCP that reads file content, or
@@ -170,7 +170,7 @@ not stored, so skip silently.
    rewriting `one_on_one.edit_lessons`, carrying the other `one_on_one` fields
    over unchanged:
    ```bash
-   python3 ~/.valor/evidence_cli.py state-set one_on_one '{"doc":"<unchanged>","format_notes":"<unchanged>","write_mode":"<unchanged>","staging_doc":"<unchanged>","edit_lessons":["...","..."]}'
+   python3 ~/.valor/evidence_cli.py state-set --merge one_on_one '{"doc":"<unchanged>","format_notes":"<unchanged>","write_mode":"<unchanged>","staging_doc":"<unchanged>","edit_lessons":["...","..."]}'
    ```
 6. **Report one line** on what the diff taught ("Learned: status lines were too
    long again; wrote them as one outcome each"), or that nothing changed.

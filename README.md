@@ -240,7 +240,7 @@ not to colleagues who can see your calendar.
 
 ```bash
 # e.g. plan-only, 9-to-5 workday:
-python3 ~/.valor/evidence_cli.py state-set planning \
+python3 ~/.valor/evidence_cli.py state-set --merge planning \
   '{"calendar_auto_write": false, "workday_start": "09:00", "workday_end": "17:00", "deep_min_hours": 2}'
 ```
 
