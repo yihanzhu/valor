@@ -258,14 +258,14 @@ else
 fi
 
 # --- Auto-detect available integrations ---
-# Only GitHub can be detected (gh CLI + auth). Jira, calendar, and news
-# default to true -- the user can disable them in state.json.
+# Only GitHub can be detected (gh CLI + auth). Jira and calendar stay off until
+# /valor-setup confirms them (DEFAULT_STATE in evidence_cli.py owns the rest).
 detect_integrations() {
     local github="false"
     if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
         github="true"
     fi
-    echo "{\"github\": $github, \"jira\": true, \"calendar\": true, \"news\": true}"
+    echo "{\"github\": $github}"
 }
 
 # --- Transforms for non-Claude-Code targets (stdin -> stdout) ---
@@ -530,74 +530,13 @@ install_shared() {
     schema_version=$(grep -oE 'STATE_SCHEMA_VERSION *= *[0-9]+' "$SCRIPT_DIR/src/evidence_cli.py" | grep -oE '[0-9]+' | head -1 || true)
     if [ -z "$schema_version" ]; then schema_version=1; fi
 
-    if [ ! -f "$VALOR_HOME/state.json" ]; then
-        cat > "$VALOR_HOME/state.json" <<STATEJSON
-{
-  "state_schema_version": $schema_version,
-  "current_level": "",
-  "target_level": "",
-  "ceiling_level": "",
-  "last_briefing_date": "",
-  "last_briefing_timestamp": "",
-  "briefing_count": 0,
-  "coaching_mode": "ambient",
-  "user_work_areas": [],
-  "user_work_areas_pinned": [],
-  "github_owner": "",
-  "jira_projects": [],
-  "integrations": $detected_intg,
-  "last_update_check": "",
-  "update_check_interval_hours": 24,
-  "verification": {
-    "enabled": true,
-    "escalation_threshold": 3,
-    "ttl_overrides": {}
-  },
-  "escalate_in_one_on_one": [],
-  "planning": {
-    "calendar_auto_write": true,
-    "workday_start": "09:00",
-    "workday_end": "18:00",
-    "deep_min_hours": 2.0,
-    "post_meeting_break_minutes": 15,
-    "block_granularity_minutes": 15,
-    "morning_buffer_minutes": 0,
-    "pre_meeting_prep_minutes": 30
-  },
-  "one_on_one": {
-    "doc": "",
-    "format_notes": "",
-    "write_mode": "off",
-    "staging_doc": ""
-  },
-  "project_focus": {
-    "enabled": false,
-    "mode": "meeting_derived",
-    "current": "",
-    "flip": "after_sync",
-    "syncs": [],
-    "auto_sync_prep": false,
-    "parked_projects": [],
-    "meeting_catalog": []
-  },
-  "prioritization": {
-    "week_goals": [],
-    "week_start": "",
-    "goals_source": ""
-  },
-  "standing_rules": []
-}
-STATEJSON
-        echo "  [OK] state.json (created)"
-    fi
-
-    # Schema migration: the SINGLE source of truth is
-    # evidence_cli._migrate_state_in_memory. install.sh no longer carries a
-    # duplicate inline migrator (the two had drifted to different key sets).
-    # Delegate to the source CLI; it migrates ~/.valor/state.json in place and
-    # self-heals a freshly-created file too if the template ever lags the schema.
+    # state.json: every default lives in evidence_cli.DEFAULT_STATE. The installer
+    # only runs the migrator (which also creates a missing file), seeding the
+    # detected integrations (github only) when none are stored, and stamps the
+    # installed version. The CLI is the one writer of state.json.
     local migrate_out
-    if migrate_out=$(python3 "$SCRIPT_DIR/src/evidence_cli.py" state-migrate 2>&1); then
+    if migrate_out=$(python3 "$SCRIPT_DIR/src/evidence_cli.py" state-migrate \
+            --integrations "$detected_intg" --installed-version "$VALOR_VERSION" 2>&1); then
         echo "  [OK] state.json (schema v$schema_version)"
         # Surface any warning lines (e.g. a corrupt state.json quarantined to a
         # backup); the normal status line is JSON, which we don't echo.
@@ -606,24 +545,6 @@ STATEJSON
         echo "  [WARN] state.json schema migration failed; existing file left untouched:"
         printf '%s\n' "$migrate_out" | sed 's/^/        /'
     fi
-
-    # Integration DETECTION is install-specific (the CLI can't probe for the gh
-    # binary). Seed detected integrations only when the field is absent or empty,
-    # so a re-run won't overwrite a user's configured integrations.
-    python3 - "$VALOR_HOME/state.json" "$detected_intg" <<'PYEOF'
-import json, sys
-path, detected = sys.argv[1], sys.argv[2]
-try:
-    state = json.loads(open(path).read())
-except Exception:
-    sys.exit(0)
-if not isinstance(state, dict):
-    sys.exit(0)
-if not isinstance(state.get("integrations"), dict) or not state["integrations"]:
-    state["integrations"] = json.loads(detected)
-    with open(path, "w") as f:
-        f.write(json.dumps(state, indent=2))
-PYEOF
 
     cp "$SCRIPT_DIR/src/evidence_cli.py" "$VALOR_HOME/evidence_cli.py"
     echo "  [OK] evidence_cli.py"
@@ -660,19 +581,6 @@ PYEOF
     cp "$SCRIPT_DIR/src/pr-console/generate.js"   "$VALOR_HOME/pr-console/generate.js"
     cp "$SCRIPT_DIR/src/pr-console/assemble.py"   "$VALOR_HOME/pr-console/assemble.py"
     echo "  [OK] pr-console/ (template + generator + assembler)"
-
-    # Record installed version
-    python3 -c "
-import json
-from datetime import datetime
-from pathlib import Path
-p = Path.home() / '.valor' / 'state.json'
-if p.exists():
-    state = json.loads(p.read_text())
-    state['installed_version'] = '$VALOR_VERSION'
-    state['installed_at'] = datetime.now().isoformat(timespec='seconds')
-    p.write_text(json.dumps(state, indent=2))
-" 2>/dev/null
 }
 
 # Remove orphaned Valor artifacts left behind by a RETIRED command, so retiring a

@@ -339,9 +339,15 @@ day's gaps and can write the plan back as calendar events. Ask two things:
    see it once, then enabling.
 
 ```bash
-python3 ~/.valor/evidence_cli.py state-set planning \
-  '{"calendar_auto_write": true, "workday_start": "09:00", "workday_end": "18:00", "deep_min_hours": 2, "post_meeting_break_minutes": 15, "block_granularity_minutes": 15, "morning_buffer_minutes": 0}'
+python3 ~/.valor/evidence_cli.py state-set --merge planning \
+  '{"calendar_auto_write": true, "workday_start": "09:00", "workday_end": "18:00"}'
 ```
+
+`--merge` changes only the fields you pass; every other `planning` setting keeps
+its stored value, so re-running setup never resets preferences you were not
+asked about. A single field can also be set with a dotted key, e.g.
+`state-set planning.workday_start 10:00`. `calendar_auto_write` must be a JSON
+boolean (`true`/`false`); anything else is rejected.
 
 `post_meeting_break_minutes` (default 15) reserves a breather after each real
 meeting before the next block is scheduled; `block_granularity_minutes` (default

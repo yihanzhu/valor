@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+
+import pytest
 from datetime import date
 from pathlib import Path
 
@@ -10,6 +12,24 @@ _spec = importlib.util.spec_from_file_location(
 )
 focus = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(focus)
+
+import sys  # noqa: E402
+
+_SRC = str(Path(__file__).resolve().parent.parent / "src")
+sys.path.insert(0, _SRC)
+try:
+    import evidence_cli  # noqa: E402  (the shared state writer focus.py imports at run time)
+finally:
+    sys.path.remove(_SRC)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_evidence_cli(tmp_path, monkeypatch):
+    """catalog_sync writes through evidence_cli's state writer, which may back up
+    the evidence DB: keep every path it could touch inside tmp."""
+    monkeypatch.setattr(evidence_cli, "VALOR_HOME", tmp_path / "ec_home")
+    monkeypatch.setattr(evidence_cli, "DB_PATH", tmp_path / "ec_home" / "evidence.sqlite")
+    monkeypatch.setattr(evidence_cli, "BACKUP_DIR", tmp_path / "ec_home" / "backups")
 
 # Two biweekly syncs, one week apart in this fixture.
 SYNCS = [
@@ -294,3 +314,10 @@ def test_empty_syncs_warning_fires_when_focus_on_but_no_syncs():
     assert focus._empty_syncs_warning({"enabled": False}, []) is None      # focus off
     assert focus._empty_syncs_warning(
         {"enabled": True, "mode": "manual"}, []) is None           # manual needs no syncs
+
+
+def test_focus_has_no_direct_state_write():
+    """state.json has ONE writer (evidence_cli); focus.py must not write it itself."""
+    text = Path(focus.__file__).read_text()
+    assert "write_text" not in text
+    assert "state_path.write" not in text

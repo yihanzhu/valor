@@ -229,13 +229,9 @@ def catalog_sync(entries, *, replace=False, remove=None) -> int:
     rest of state. Returns the catalog count, or -1 on failure."""
     state_path = VALOR_HOME / "state.json"
     try:
-        state = json.loads(state_path.read_text())
+        json.loads(state_path.read_text())
     except (OSError, json.JSONDecodeError):
         return -1
-    pf = state.get("project_focus")
-    if not isinstance(pf, dict):
-        pf = {}
-        state["project_focus"] = pf
 
     def _entry(e):
         out = {"title": _norm(e.get("title")),
@@ -245,24 +241,43 @@ def catalog_sync(entries, *, replace=False, remove=None) -> int:
             out["source"] = e["source"]
         return out
 
-    by_title = {}
-    if not replace:
-        for e in (pf.get("meeting_catalog") or []):
+    count = []
+
+    def mutate(state):
+        pf = state.get("project_focus")
+        if not isinstance(pf, dict):
+            pf = {}
+            state["project_focus"] = pf
+        by_title = {}
+        if not replace:
+            for e in (pf.get("meeting_catalog") or []):
+                if isinstance(e, dict) and _norm(e.get("title")):
+                    by_title[_norm(e["title"])] = _entry(e)
+        for e in (entries or []):
             if isinstance(e, dict) and _norm(e.get("title")):
                 by_title[_norm(e["title"])] = _entry(e)
-    for e in (entries or []):
-        if isinstance(e, dict) and _norm(e.get("title")):
-            by_title[_norm(e["title"])] = _entry(e)
-    for t in (remove or []):
-        by_title.pop(_norm(t), None)
+        for t in (remove or []):
+            by_title.pop(_norm(t), None)
+        out = sorted(by_title.values(), key=lambda x: x["title"])
+        pf["meeting_catalog"] = out
+        count.append(len(out))
 
-    out = sorted(by_title.values(), key=lambda x: x["title"])
-    pf["meeting_catalog"] = out
+    # The ONE state.json writer lives in evidence_cli (atomic, locked); it is
+    # installed next to this file.
+    here = str(Path(__file__).resolve().parent)
+    added = here not in sys.path
+    if added:
+        sys.path.insert(0, here)
     try:
-        state_path.write_text(json.dumps(state, indent=2))
-    except OSError:
+        import evidence_cli
+        evidence_cli.VALOR_HOME = VALOR_HOME  # one home for both modules
+        evidence_cli.update_state(mutate)
+    except (OSError, ImportError):
         return -1
-    return len(out)
+    finally:
+        if added and here in sys.path:
+            sys.path.remove(here)
+    return count[0]
 
 
 # --- CLI -----------------------------------------------------------------

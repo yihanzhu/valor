@@ -48,45 +48,19 @@ instead.
 
 ### 4. Seed `state.json`
 
-Write the base profile fields, then let the CLI stamp the schema version and
-backfill every newer schema key. The base fields below are the ones later
-steps and the commands read directly (notably `integrations`, which the GitHub
-detection in step 6 writes into) — the migrator does **not** create them, so
-they must be seeded here:
+The CLI owns every default (`DEFAULT_STATE` in `evidence_cli.py`), so there is
+nothing to write by hand. One command creates the file, stamps the schema
+version and fills every key — including `integrations`, which starts with
+nothing connected (`github`, `jira` and `calendar` are `false`; step 6 and the
+setup questions turn them on):
 
 ```bash
-cat > ~/.valor/state.json <<'JSON'
-{
-  "current_level": "",
-  "target_level": "",
-  "ceiling_level": "",
-  "last_briefing_date": "",
-  "last_briefing_timestamp": "",
-  "briefing_count": 0,
-  "coaching_mode": "ambient",
-  "user_work_areas": [],
-  "user_work_areas_pinned": [],
-  "github_owner": "",
-  "jira_projects": [],
-  "integrations": {
-    "github": false,
-    "jira": false,
-    "calendar": false,
-    "news": true
-  }
-}
-JSON
-
-# Stamp the current schema version and backfill newer keys (routines,
-# verification, planning, ...). The CLI owns the schema, so nothing here
-# pins a version number.
 python3 ~/.valor/evidence_cli.py state-migrate
 ```
 
-Do **not** write a `state_schema_version` field or number above — the CLI
-(`STATE_SCHEMA_VERSION` in `evidence_cli.py`) is the single source of truth for
-the schema version, and `state-migrate` stamps it. Duplicating that literal is
-exactly how the two drifted apart.
+Do **not** write a `state.json` or a `state_schema_version` number yourself:
+the CLI (`STATE_SCHEMA_VERSION` in `evidence_cli.py`) is the single source of
+truth, and a second copy of the defaults is exactly how they drifted apart.
 
 ### 5. Install the career framework template
 
