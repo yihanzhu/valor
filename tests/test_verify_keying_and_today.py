@@ -221,18 +221,11 @@ def evidence(tmp_path, monkeypatch):
 
 
 def _freeze_local_date(monkeypatch):
-    """Pin 'now' to 23:30 local on a fixed day, where the UTC date can differ."""
+    """Pin 'today' (the local calendar day) to a fixed date."""
     import datetime as dt
 
-    fixed = dt.datetime(2026, 6, 10, 23, 30).astimezone()
-
-    class FrozenDT(dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return fixed if tz is None else fixed.astimezone(tz)
-
-    monkeypatch.setattr(cli, "datetime", FrozenDT)
-    return fixed.date()
+    monkeypatch.setattr(cli, "_local_today", lambda: dt.date(2026, 6, 10))
+    return dt.date(2026, 6, 10)
 
 
 def _add(statement, day):
