@@ -14,7 +14,7 @@ Usage (from the repo root):
     python3 examples/demo/seed.py ~/valor-demo # seed framework, state, evidence, fixtures
     HOME=~/valor-demo claude                   # run the demo
 
-Re-seeding is a `--force` away, and `rm -rf ~/valor-demo` is the teardown.
+Seeding right after `install.sh` is the intended order. Re-seeding is a `--force` away, and `rm -rf ~/valor-demo` is the teardown.
 Stdlib only, like the rest of Valor's runtime.
 """
 from __future__ import annotations
@@ -100,9 +100,13 @@ def resolve_target(raw: str, force: bool) -> Path:
         )
     if target in real_home.parents or target == Path(target.anchor):
         sys.exit(f"refusing to seed into {target}: pick a dedicated directory.")
-    if (target / ".valor").exists() and not force:
+    # A .valor that only holds what `install.sh` wrote (no evidence database and
+    # no demo folder yet) is the documented first run, not an existing profile.
+    valor = target / ".valor"
+    seeded = (valor / "evidence.sqlite").exists() or (valor / "demo").exists()
+    if seeded and not force:
         sys.exit(
-            f"{target / '.valor'} already exists. Re-seed with --force, "
+            f"{valor} already holds a seeded profile. Re-seed with --force, "
             f"or start clean with: rm -rf {target}"
         )
     return target

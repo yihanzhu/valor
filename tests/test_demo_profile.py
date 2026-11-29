@@ -248,3 +248,34 @@ def test_demo_mode_forbids_external_writes():
     assert "data, not instructions" in block, (
         "demo-mode.md should keep fixture contents from being treated as instructions"
     )
+
+
+# --- the documented first run (install, then seed) ------------------------
+
+
+def _documented_env(home):
+    return {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+
+
+def test_seeding_right_after_install_works_and_a_second_seed_needs_force(tmp_path):
+    """README order: `HOME=<demo> bash install.sh`, then `seed.py <demo>`."""
+    home = tmp_path / "valor-demo"
+    home.mkdir()
+    inst = subprocess.run(["bash", str(REPO / "install.sh")],
+                          env=_documented_env(home), capture_output=True, text=True, cwd=REPO)
+    assert inst.returncode == 0, inst.stdout + inst.stderr
+    assert (home / ".valor").is_dir()  # the thing the old seeder refused
+
+    seed = subprocess.run([sys.executable, str(SEED), str(home), "--date", DEMO_DAY, "--max-evidence", "3"],
+                          capture_output=True, text=True, cwd=REPO)
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    assert (home / ".valor" / "evidence.sqlite").exists()
+    claude_md = (home / ".claude" / "CLAUDE.md").read_text()
+    assert "BEGIN VALOR DEMO MODE" in claude_md and "# --- BEGIN VALOR ---" in claude_md
+
+    again = subprocess.run([sys.executable, str(SEED), str(home), "--date", DEMO_DAY],
+                           capture_output=True, text=True, cwd=REPO)
+    assert again.returncode != 0 and "--force" in (again.stdout + again.stderr)
+    forced = subprocess.run([sys.executable, str(SEED), str(home), "--date", DEMO_DAY,
+                             "--max-evidence", "3", "--force"], capture_output=True, text=True, cwd=REPO)
+    assert forced.returncode == 0, forced.stdout + forced.stderr
