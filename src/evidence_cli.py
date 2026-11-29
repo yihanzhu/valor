@@ -30,10 +30,15 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import json
+import os
 import shutil
 import sqlite3
 import sys
+import tempfile
+import threading
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -783,234 +788,196 @@ def cmd_weekly_summary_get(args: argparse.Namespace) -> None:
 VALOR_HOME = Path.home() / ".valor"
 
 
+# --- state.json: ONE source of defaults ------------------------------------
+# Every key a fresh state.json holds, with its default. The installers
+# (install.sh, /valor-setup) do not carry a copy: they call `state-migrate`,
+# which fills this in. Add a base key here and nowhere else.
+#
+# Per-key history lives in docs/ and git blame; the shape is what matters:
+#   planning        day-planning config read by plan.py (calendar_auto_write is
+#                   the write kill switch; reads are gated by integrations.calendar)
+#   one_on_one      the user's 1:1 doc config (write_mode is normalised to a safe
+#                   value; an unknown value never widens write access)
+#   project_focus   opt-in project customisation read by focus.py
+#   prioritization  this week's goals; standing_rules is a SEPARATE top-level key
+#                   so the weekly goal refresh can never drop it
+DEFAULT_STATE: dict = {
+    "state_schema_version": 0,  # stamped to STATE_SCHEMA_VERSION on migrate
+    "current_level": "",
+    "target_level": "",
+    "ceiling_level": "",
+    "last_briefing_date": "",
+    "last_briefing_timestamp": "",
+    "briefing_count": 0,
+    "coaching_mode": "ambient",
+    "user_work_areas": [],
+    "user_work_areas_pinned": [],
+    "github_owner": "",
+    "jira_projects": [],
+    # Nothing is assumed connected: github is detected by the installer, and
+    # /valor-setup confirms jira and calendar before turning them on.
+    "integrations": {"github": False, "jira": False, "calendar": False, "news": True},
+    "last_update_check": "",
+    "update_check_interval_hours": 24,
+    "verification": {"enabled": True, "escalation_threshold": 3, "ttl_overrides": {}},
+    "escalate_in_one_on_one": [],
+    "planning": {
+        "calendar_auto_write": True,
+        "workday_start": "09:00",
+        "workday_end": "18:00",
+        "deep_min_hours": 2.0,
+        "post_meeting_break_minutes": 15,
+        "block_granularity_minutes": 15,
+        "morning_buffer_minutes": 0,
+        "pre_meeting_prep_minutes": 30,
+    },
+    "one_on_one": {
+        "doc": "", "format_notes": "", "write_mode": "off", "staging_doc": "",
+        "edit_lessons": [],
+    },
+    "project_focus": {
+        "enabled": False,
+        "mode": "meeting_derived",
+        "current": "",
+        "flip": "after_sync",
+        "syncs": [],
+        "auto_sync_prep": False,
+        "parked_projects": [],
+        "meeting_catalog": [],
+    },
+    "prioritization": {
+        "week_goals": [],
+        "week_start": "",
+        "goals_source": "",
+        "completed_goals": [],
+    },
+    "standing_rules": [],
+    "routines": {},
+    "manager": None,
+    "host": None,
+    "ooo_dates": [],
+    "muted_ids": [],
+}
+
+# Dicts filled as a whole (never key by key): a partial user value is kept.
+_ATOMIC_DICTS = ("integrations",)
+# Safety switches: a non-boolean value (e.g. the string "false", which is truthy)
+# falls back to the safe side. path -> value used when the stored one is not a bool.
+_BOOLEAN_SWITCHES = {
+    ("planning", "calendar_auto_write"): False,
+    ("verification", "enabled"): True,
+    ("project_focus", "enabled"): False,
+    ("project_focus", "auto_sync_prep"): False,
+}
+_INTEGRATION_NAMES = ("github", "jira", "calendar", "news")
+# Keys retired in later schema versions, pruned by the migrator.
+_RETIRED_KEYS = {"project_focus": ("sync_scan_interval_days", "last_sync_scan", "meeting_baseline")}
+
+
+def _fill_defaults(state: dict, defaults: dict, atomic: tuple = ()) -> None:
+    """Add missing keys from `defaults`, replacing a wrong-typed dict or list with
+    the default. Never overwrites a user's valid value."""
+    for key, default in defaults.items():
+        if key not in state:
+            state[key] = copy.deepcopy(default)
+        elif isinstance(default, dict) and not isinstance(state[key], dict):
+            state[key] = copy.deepcopy(default)
+        elif isinstance(default, list) and not isinstance(state[key], list):
+            state[key] = copy.deepcopy(default)
+        elif isinstance(default, dict) and key not in atomic and default:
+            _fill_defaults(state[key], default)
+
+
 def _migrate_state_in_memory(state: dict) -> dict:
     """Return state with current-schema keys ensured.
 
-    Adds missing keys with safe defaults and prunes keys retired in later
-    schema versions; never overwrites existing user-set values.
-    Idempotent — safe to call on already-migrated state.
+    Fills every key of DEFAULT_STATE, prunes keys retired in later schema
+    versions, and normalises the safety switches. Never overwrites a valid
+    user-set value. Idempotent -- safe to call on already-migrated state.
     """
-    if "routines" not in state or not isinstance(state.get("routines"), dict):
-        state["routines"] = {}
-    if "manager" not in state:
-        state["manager"] = None
-    if "host" not in state:
-        state["host"] = None
-    # v3: update-check bookkeeping. Was install.sh-only; ensured here too so the
-    # CLI migrator is the single schema authority and install.sh can delegate.
-    if "last_update_check" not in state:
-        state["last_update_check"] = ""
-    if "update_check_interval_hours" not in state:
-        state["update_check_interval_hours"] = 24
-    # v5: verification gate config (verify.py). Kill switch + escalation knob.
-    # Per-type TTLs live in verify.py; ttl_overrides here can override them.
-    if "verification" not in state or not isinstance(state.get("verification"), dict):
-        state["verification"] = {
-            "enabled": True,
-            "escalation_threshold": 3,
-            "ttl_overrides": {},
-        }
-    else:
-        ver = state["verification"]
-        ver.setdefault("enabled", True)
-        ver.setdefault("escalation_threshold", 3)
-        ver.setdefault("ttl_overrides", {})
-    # v5: items a carry-forward audit (Phase 3) flags for the next 1:1.
-    # Surfaced by valor-prep. Initialized here so readers never KeyError.
-    if "escalate_in_one_on_one" not in state or not isinstance(
-        state.get("escalate_in_one_on_one"), list
-    ):
-        state["escalate_in_one_on_one"] = []
-    # v6: day-planning config (plan.py). `calendar_auto_write` is the write
-    # kill switch (read is gated separately by integrations.calendar). Workday
-    # bounds + deep-block threshold tune the gap-fit pass.
-    # v9 adds post_meeting_break_minutes (a breather after real meetings);
-    # v12 adds block_granularity_minutes (snap blocks to clean clock boundaries);
-    # v13 adds morning_buffer_minutes (no tasks until N min after workday_start);
-    # v15 adds pre_meeting_prep_minutes (a prep block before prep-worthy meetings).
-    if "planning" not in state or not isinstance(state.get("planning"), dict):
-        state["planning"] = {
-            "calendar_auto_write": True,
-            "workday_start": "09:00",
-            "workday_end": "18:00",
-            "deep_min_hours": 2.0,
-            "post_meeting_break_minutes": 15,
-            "block_granularity_minutes": 15,
-            "morning_buffer_minutes": 0,
-            "pre_meeting_prep_minutes": 30,
-        }
-    else:
-        plan = state["planning"]
-        plan.setdefault("calendar_auto_write", True)
-        plan.setdefault("workday_start", "09:00")
-        plan.setdefault("workday_end", "18:00")
-        plan.setdefault("deep_min_hours", 2.0)
-        plan.setdefault("post_meeting_break_minutes", 15)
-        plan.setdefault("block_granularity_minutes", 15)
-        plan.setdefault("morning_buffer_minutes", 0)
-        plan.setdefault("pre_meeting_prep_minutes", 30)
-    # v7: 1:1 doc config. `doc` points valor-prep at the user's running 1:1 doc
-    # so it can learn the format and draft this week's entry to match;
-    # `format_notes` is an optional fallback when the doc can't be read. Both are
-    # user-local (the doc reference is never committed).
-    # v20 adds `write_mode` (see ONE_ON_ONE_WRITE_MODES; default "off") and
-    # `staging_doc`, the user's private doc that "staging" writes into. Off
-    # unless the user opts in; an unknown value resets to "off" so a bad value
-    # can never widen write access.
-    # v22 adds `edit_lessons`: short, content-free rules valor-prep learned by
-    # diffing its last draft against the entry the user actually kept (e.g.
-    # "user empties Discussion topics; suggest topics in chat"). Prep reads them
-    # before drafting and rewrites the list after each comparison.
-    if "one_on_one" not in state or not isinstance(state.get("one_on_one"), dict):
-        state["one_on_one"] = {
-            "doc": "", "format_notes": "", "write_mode": "off", "staging_doc": "",
-            "edit_lessons": [],
-        }
-    else:
-        oo = state["one_on_one"]
-        oo.setdefault("doc", "")
-        oo.setdefault("format_notes", "")
-        oo.setdefault("staging_doc", "")
-        if not isinstance(oo.get("edit_lessons"), list):
-            oo["edit_lessons"] = []
-        if oo.get("write_mode") not in ONE_ON_ONE_WRITE_MODES:
-            oo["write_mode"] = "off"
-    # v8: project-focus customization (focus.py). Opt-in: when `enabled`, the
-    # briefing plans around the current project only and hides the rest.
-    # `mode` is "meeting_derived" (focus follows the next per-project sync on the
-    # calendar) or "manual" (`current` is set by the user). `syncs` holds the
-    # user's sync labels -> project mapping (local; never committed). Disabled by
-    # default so one-project users never see it.
-    # v11 added meeting_baseline (flat titles), superseded in v14 by
-    # meeting_catalog (categorized entries: project_sync, 1:1, social, ...). v16
-    # drops the periodic-rescan throttle (sync_scan_interval_days, last_sync_scan)
-    # — the briefing drift-checks the catalog DAILY — and adds auto_sync_prep
-    # (opt-in, default false; schedules /valor-sync-prep before a sync in
-    # interactive briefings) + parked_projects (declined "new project?" syncs,
-    # so they're never re-prompted). An explicit stored value is never changed.
-    if "project_focus" not in state or not isinstance(state.get("project_focus"), dict):
-        state["project_focus"] = {
-            "enabled": False,
-            "mode": "meeting_derived",
-            "current": "",
-            "flip": "after_sync",
-            "syncs": [],
-            "auto_sync_prep": False,
-            "parked_projects": [],
-            "meeting_catalog": [],
-        }
-    else:
-        pf = state["project_focus"]
-        pf.setdefault("enabled", False)
-        pf.setdefault("mode", "meeting_derived")
-        pf.setdefault("current", "")
-        pf.setdefault("flip", "after_sync")
-        pf.setdefault("syncs", [])
-        pf.setdefault("auto_sync_prep", False)
-        pf.setdefault("parked_projects", [])
-        # v16: drop the periodic-rescan throttle (drift-check now runs daily).
-        pf.pop("sync_scan_interval_days", None)
-        pf.pop("last_sync_scan", None)
-        # v14: drop the flat baseline; the catalog re-seeds (categorized) next run.
-        pf.setdefault("meeting_catalog", [])
-        pf.pop("meeting_baseline", None)
-    # v17: weekly prioritization. `week_goals` is the short, ordered list of this
-    # week's goals (extracted silently from the 1:1 doc; the briefing ranks todos
-    # against them); `week_start` is the ISO-Monday those goals cover (empty or
-    # stale -> the briefing re-reads the doc); `goals_source` records where they
-    # came from.
-    if "prioritization" not in state or not isinstance(state.get("prioritization"), dict):
-        state["prioritization"] = {
-            "week_goals": [],
-            "week_start": "",
-            "goals_source": "",
-            "completed_goals": [],
-        }
-    else:
-        pr = state["prioritization"]
-        if not isinstance(pr.get("week_goals"), list):
-            pr["week_goals"] = []
-        pr.setdefault("week_start", "")
-        pr.setdefault("goals_source", "")
-        # v18: `completed_goals` is the subset of this week's `week_goals` the
-        # user has already finished. The wrap-up appends a goal here the moment
-        # it confirms that goal done (a meeting decision, a demo — completions
-        # with no PR/ticket artifact for the claim gate to catch). The briefing
-        # then retires it by reading status, instead of re-inferring completion
-        # from free-text evidence every morning — a manual scan that silently
-        # under-fired and re-planned finished goals. Lives INSIDE prioritization
-        # (unlike standing_rules) so the weekly goal-refresh resets it for the
-        # new week along with the goals it tracks.
-        if not isinstance(pr.get("completed_goals"), list):
-            pr["completed_goals"] = []
-    # `standing_rules` are durable sequencing/priority corrections the user made
-    # (e.g. "B after A ships") that future briefings honor so they're
-    # never re-corrected. Kept as a SEPARATE top-level key — NOT inside
-    # `prioritization` — so the weekly goal-refresh (which rewrites the whole
-    # prioritization block) can never accidentally drop them. Correcting the order
-    # writes here; refreshing goals writes there.
-    if not isinstance(state.get("standing_rules"), list):
-        state["standing_rules"] = []
-    # v19: out-of-office dates ("YYYY-MM-DD"). The morning briefing records the
-    # full-day outOfOffice events it sees on the calendar (today + the look-ahead
-    # window it already scans) here; cmd_context then suppresses the
-    # briefing/wrapup/weekly auto-suggestion on those days, and the briefing/wrapup
-    # short-circuit when today is one. cmd_context is offline by design (stdlib, no
-    # network), so it can't read the calendar itself — this list is how OOO
-    # awareness reaches the suggest-gate. The briefing prunes past dates when it
-    # rewrites the list, so it stays small.
-    if not isinstance(state.get("ooo_dates"), list):
-        state["ooo_dates"] = []
-    # v21: stable ids ("owner/repo#N", "PROJ-42") the user told the briefing to
-    # stop mentioning ("not mine", "stop mentioning this"). Live sources — review
-    # requests, watched tickets — have no claim for verify.py to drop, so without
-    # this a dismissed PR resurfaced through `review-requested=@me` every morning.
-    # The briefing filters these out before ranking.
-    if not isinstance(state.get("muted_ids"), list):
-        state["muted_ids"] = []
+    # A section that is present but not an object (e.g. "planning": false) is
+    # being replaced by the defaults; its safety switches must then take the SAFE
+    # value, not the fresh-install default.
+    broken = {sec for (sec, _k) in _BOOLEAN_SWITCHES
+              if sec in state and not isinstance(state[sec], dict)}
+    _fill_defaults(state, DEFAULT_STATE, atomic=_ATOMIC_DICTS)
+    for (section, key), safe in _BOOLEAN_SWITCHES.items():
+        if section in broken:
+            state[section][key] = safe
+    for section, keys in _RETIRED_KEYS.items():
+        for k in keys:
+            state[section].pop(k, None)
+    if state["one_on_one"].get("write_mode") not in ONE_ON_ONE_WRITE_MODES:
+        state["one_on_one"]["write_mode"] = "off"
+    for (section, key), safe in _BOOLEAN_SWITCHES.items():
+        if not isinstance(state[section].get(key), bool):
+            state[section][key] = safe
+    intg = state["integrations"]
+    for name in _INTEGRATION_NAMES:
+        if name in intg and not isinstance(intg[name], bool):
+            intg[name] = False  # fail closed: "false" must not switch a tool on
     state["state_schema_version"] = STATE_SCHEMA_VERSION
     return state
 
 
-def _quarantine_corrupt_state(state_path: Path) -> None:
+def _quarantine_corrupt_state(state_path: Path) -> bool:
     """Move a corrupt state.json aside (timestamped) instead of overwriting it.
 
     A subsequent write would otherwise persist all-defaults over the user's
     profile. Renaming preserves the data for hand-recovery AND removes the file
     from the read path, so it is never re-quarantined. Best-effort: a failed
-    move must not crash the caller, which still needs a usable state.
+    move must not crash the caller, which still needs a usable state. Returns
+    True when it moved the file; False when the file was repaired (or vanished)
+    in the meantime, so the caller must read it again.
     """
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = state_path.with_name(f"{state_path.name}.corrupt-{stamp}")
     try:
-        state_path.replace(backup)
+        # Under the lock, and only if the file is STILL corrupt: a writer may have
+        # repaired it since this reader saw the bad bytes.
+        with _state_lock():
+            try:
+                json.loads(state_path.read_text())
+                return False
+            except OSError:
+                return False
+            except ValueError:
+                pass
+            state_path.replace(backup)
         print(
             f"[valor] state.json was unreadable (corrupt JSON); quarantined to "
             f"{backup.name} and starting from a fresh default.",
             file=sys.stderr,
         )
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _read_state() -> dict:
     state_path = VALOR_HOME / "state.json"
-    try:
-        raw = state_path.read_text()
-    except OSError:
-        # Genuinely missing/unreadable -> start clean. cmd_context runs at every
-        # session start, so a hard crash here would brick the whole agent rule.
-        return _migrate_state_in_memory({})
-    try:
-        state = json.loads(raw)
-        if not isinstance(state, dict):
-            state = {}
-    except json.JSONDecodeError:
-        # The file exists but is corrupt. Atomic writes (_write_state) make a
-        # torn read impossible, so this is real on-disk damage. Returning {} and
-        # letting the next write persist all-defaults would SILENTLY destroy the
-        # user's profile -- quarantine the file first so nothing is lost.
-        _quarantine_corrupt_state(state_path)
+    for attempt in range(3):
+        try:
+            raw = state_path.read_text(errors="replace")  # bad bytes -> corrupt-JSON path
+        except OSError:
+            # Genuinely missing/unreadable -> start clean. cmd_context runs at every
+            # session start, so a hard crash here would brick the whole agent rule.
+            return _migrate_state_in_memory({})
+        try:
+            state = json.loads(raw)
+            if not isinstance(state, dict):
+                state = {}
+            break
+        except json.JSONDecodeError:
+            # The file exists but is corrupt. Atomic writes (_write_state) make a
+            # torn read impossible, so this is real on-disk damage. Returning {} and
+            # letting the next write persist all-defaults would SILENTLY destroy the
+            # user's profile -- quarantine the file first so nothing is lost.
+            if _quarantine_corrupt_state(state_path):
+                state = {}
+                break
+            # Not moved: a writer repaired (or removed) it since we read it. Read again.
+    else:
         state = {}
     return _migrate_state_in_memory(state)
 
@@ -1028,7 +995,45 @@ def _on_disk_state_version(state_path: Path) -> int | None:
     return version if isinstance(version, int) else 0
 
 
+_lock_depth = threading.local()
+
+
+@contextlib.contextmanager
+def _state_lock():
+    """Exclusive lock around a state.json read-modify-write, so two sessions
+    cannot lose each other's changes. Re-entrant within a thread. Where fcntl is
+    unavailable (native Windows) it is a no-op: concurrent writers there can
+    still lose an update, though each write itself stays atomic."""
+    depth = getattr(_lock_depth, "n", 0)
+    if depth:
+        _lock_depth.n = depth + 1
+        try:
+            yield
+        finally:
+            _lock_depth.n -= 1
+        return
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    VALOR_HOME.mkdir(parents=True, exist_ok=True)
+    with open(VALOR_HOME / ".state.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _lock_depth.n = 1
+        try:
+            yield
+        finally:
+            _lock_depth.n = 0
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def _write_state(state: dict) -> None:
+    """THE writer of state.json (focus.py and the installers go through it too).
+
+    Atomic: a unique temp file in the same folder, then one rename, so a killed
+    process never leaves a half-written file and two writers never share a temp
+    name. Callers that read-modify-write do it inside update_state()."""
     state_path = VALOR_HOME / "state.json"
     state_path.parent.mkdir(parents=True, exist_ok=True)
     # _read_state migrates in memory; this write is what persists a pending
@@ -1037,21 +1042,77 @@ def _write_state(state: dict) -> None:
     on_disk_version = _on_disk_state_version(state_path)
     if on_disk_version is not None and on_disk_version < STATE_SCHEMA_VERSION:
         _auto_backup(reason=f"before migrating state from v{on_disk_version}")
-    # Atomic write: a killed process must not leave a half-written (corrupt)
-    # state.json that the next read would choke on.
-    tmp = state_path.with_name(state_path.name + ".tmp")
-    tmp.write_text(json.dumps(state, indent=2))
-    tmp.replace(state_path)
+    fd, tmp = tempfile.mkstemp(dir=state_path.parent, prefix="state.json.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(state, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, state_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def update_state(mutate) -> dict:
+    """Read (migrated) state, let `mutate(state)` change it, write it back, all
+    under the state lock. Returns the new state."""
+    with _state_lock():
+        state = _read_state()
+        mutate(state)
+        _migrate_state_in_memory(state)  # a replaced object is completed before it is stored
+        _write_state(state)
+        return state
+
+
+def _raw_state_on_disk() -> dict:
+    """state.json exactly as stored (no migration); {} when missing or unreadable."""
+    try:
+        raw = json.loads((VALOR_HOME / "state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def cmd_state_migrate(args: argparse.Namespace) -> None:
-    """Persist any pending state.json schema migrations.
+    """Persist any pending state.json schema migrations (idempotent).
 
     Reads state (which auto-migrates in memory), then writes it back so the
-    on-disk file matches the current schema. Idempotent.
+    on-disk file matches the current schema. This is also how a fresh install
+    gets its state.json: every default lives in DEFAULT_STATE.
+
+    --integrations JSON  seed the detected integrations (e.g. {"github": true}),
+                         but only when the file has none stored yet.
+    --installed-version V  stamp installed_version / installed_at.
     """
-    state = _read_state()
-    _write_state(state)
+    detected = None
+    if getattr(args, "integrations", None):
+        try:
+            detected = json.loads(args.integrations)
+        except ValueError:
+            print("Error: --integrations must be a JSON object", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(detected, dict) or not all(
+            k in _INTEGRATION_NAMES and isinstance(v, bool) for k, v in detected.items()
+        ):
+            print("Error: --integrations takes booleans for github/jira/calendar/news",
+                  file=sys.stderr)
+            sys.exit(1)
+
+    def mutate(state: dict) -> None:
+        if detected is not None and not _raw_integrations_present:
+            state["integrations"] = {**DEFAULT_STATE["integrations"], **detected}
+        if getattr(args, "installed_version", None):
+            state["installed_version"] = args.installed_version
+            state["installed_at"] = datetime.now().isoformat(timespec="seconds")
+
+    with _state_lock():
+        raw_intg = _raw_state_on_disk().get("integrations")
+        _raw_integrations_present = isinstance(raw_intg, dict) and bool(raw_intg)
+        state = _read_state()
+        mutate(state)
+        _write_state(state)
     print(json.dumps({
         "status": "ok",
         "state_schema_version": state.get("state_schema_version"),
@@ -1296,31 +1357,117 @@ def cmd_context(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def _type_name(v) -> str:
+    return {bool: "boolean", str: "string", list: "list", dict: "object",
+            int: "number", float: "number", type(None): "null"}.get(type(v), type(v).__name__)
+
+
+def _check_type(default, value, path: str) -> None:
+    """Reject a value whose JSON type differs from the default's, recursively for
+    objects. A default of None (manager, host) accepts anything. A bool is never a
+    number and a number is never a bool: calendar_auto_write "false" must not pass."""
+    if default is None:
+        return
+    if isinstance(default, bool):
+        ok = isinstance(value, bool)
+    elif isinstance(default, (int, float)):
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    else:
+        ok = isinstance(value, type(default))
+    if not ok:
+        raise ValueError(f"{path} must be a {_type_name(default)}, got {_type_name(value)} "
+                         f"{json.dumps(value)[:40]}")
+    if isinstance(default, dict) and default:
+        for k, v in value.items():
+            if k in default:
+                _check_type(default[k], v, f"{path}.{k}")
+
+
+def _default_at(path: list[str]):
+    """The DEFAULT_STATE value at a dotted path; (found, value)."""
+    node = DEFAULT_STATE
+    for part in path:
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _deep_merge(dst: dict, src: dict) -> None:
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+
+
 def cmd_state_set(args: argparse.Namespace) -> None:
-    state = _read_state()
+    """Patch state.json. Keys may be dotted (planning.workday_start). Values are
+    type-checked against DEFAULT_STATE. With --merge an object value is merged into
+    the stored object instead of replacing it, so setting one planning field never
+    resets the others."""
     pairs = args.pairs
     if len(pairs) % 2 != 0:
         print("Error: state-set requires key value pairs", file=sys.stderr)
         sys.exit(1)
-    for i in range(0, len(pairs), 2):
-        key, val = pairs[i], pairs[i + 1]
-        if val.startswith("+") or (val.startswith("-") and len(val) > 1):
+    merge = getattr(args, "merge", False)
+
+    def apply(state: dict) -> None:
+        for i in range(0, len(pairs), 2):
+            key, val = pairs[i], pairs[i + 1]
+            path = key.split(".")
+            parent = state
+            for part in path[:-1]:
+                if part not in parent:
+                    parent[part] = {}
+                elif not isinstance(parent[part], dict):
+                    print(f"Error: state-set {key}: '{part}' is a "
+                          f"{_type_name(parent[part])}, not an object", file=sys.stderr)
+                    sys.exit(1)
+                parent = parent[part]
+            leaf = path[-1]
+            found, default = _default_at(path)
+            if val.startswith("+") or (val.startswith("-") and len(val) > 1):
+                try:
+                    delta = int(val)
+                    if found and (default is None or isinstance(default, bool)
+                                  or not isinstance(default, (int, float))):
+                        print(f"Error: state-set {key} is a {_type_name(default)}; "
+                              f"{val} only increments numbers", file=sys.stderr)
+                        sys.exit(1)
+                    existing = parent.get(leaf, 0)
+                    if isinstance(existing, (bool, list, dict)):
+                        # Never turn a list/object/switch into a counter: that would
+                        # silently destroy user data (priorities, rules, an opt-out).
+                        print(f"Error: state-set {key} is a {_type_name(existing)}, not a number; "
+                              f"{val} only increments numbers (nothing was changed).", file=sys.stderr)
+                        sys.exit(1)
+                    if not isinstance(existing, (int, float)):
+                        print(f"Warning: '{key}' is {type(existing).__name__}, not numeric. "
+                              f"Resetting to {delta}.", file=sys.stderr)
+                        existing = 0
+                    parent[leaf] = existing + delta
+                    continue
+                except ValueError:
+                    pass
             try:
-                delta = int(val)
-                existing = state.get(key, 0)
-                if isinstance(existing, bool) or not isinstance(existing, (int, float)):
-                    print(f"Warning: '{key}' is {type(existing).__name__}, not numeric. "
-                          f"Resetting to {delta}.", file=sys.stderr)
-                    existing = 0
-                state[key] = existing + delta
-                continue
-            except ValueError:
-                pass
-        try:
-            state[key] = json.loads(val)
-        except (json.JSONDecodeError, ValueError):
-            state[key] = val
-    _write_state(state)
+                value = json.loads(val)
+            except (json.JSONDecodeError, ValueError):
+                value = val
+            if found and isinstance(default, str) and not isinstance(value, str):
+                value = val  # a text field keeps what was typed ("4" stays "4", not 4)
+            if found:
+                try:
+                    _check_type(default, value, key)
+                except ValueError as exc:
+                    print(f"Error: state-set {exc}", file=sys.stderr)
+                    sys.exit(1)
+            if merge and isinstance(value, dict) and isinstance(parent.get(leaf), dict):
+                _deep_merge(parent[leaf], value)
+            else:
+                parent[leaf] = value
+
+    update_state(apply)
 
 
 def cmd_framework_slice(args: argparse.Namespace) -> None:
@@ -1673,15 +1820,22 @@ def main() -> None:
     p_state_set = sub.add_parser("state-set",
                                  help="Patch state.json fields (key value pairs)")
     p_state_set.add_argument("pairs", nargs="+",
-                             help="Key-value pairs (e.g. last_briefing_date 2026-04-13 briefing_count +1)")
+                             help="Key-value pairs (e.g. last_briefing_date 2026-04-13 briefing_count +1). "
+                                  "Dotted keys set one nested field (planning.workday_start 10:00).")
+    p_state_set.add_argument("--merge", action="store_true",
+                             help="Merge an object value into the stored object instead of replacing it")
     sub.add_parser("framework-slice",
                    help="Extract career framework sections for configured levels")
     sub.add_parser("setup-status",
                    help="Check what setup steps are complete (JSON)")
     sub.add_parser("framework-validate",
                    help="Validate career_framework.md structure (JSON)")
-    sub.add_parser("state-migrate",
-                   help="Persist any pending state.json schema migrations (idempotent)")
+    p_state_migrate = sub.add_parser("state-migrate",
+                                     help="Create/migrate state.json from DEFAULT_STATE (idempotent)")
+    p_state_migrate.add_argument("--integrations", default=None,
+                                 help='Detected integrations to seed when none are stored, e.g. \'{"github": true}\'')
+    p_state_migrate.add_argument("--installed-version", default=None,
+                                 help="Stamp installed_version / installed_at")
 
     args = parser.parse_args()
     commands = {

@@ -15,12 +15,14 @@ below. If it fails at runtime (e.g. `gh` not authenticated), note it once
 and suggest the user set it to `false` via:
 
 ```
-python3 ~/.valor/evidence_cli.py state-set integrations '{"github":false,"jira":true,"calendar":true,"news":true}'
+python3 ~/.valor/evidence_cli.py state-set integrations.github false
 ```
 
-The installer auto-detects `gh` CLI availability. Other integrations
-(Jira, Calendar, News) default to `true` and should be set to `false`
-by the user if unavailable.
+The installer auto-detects `gh` CLI availability. Jira and Calendar start as
+`false` and are turned on by `/valor-setup` once the tool is connected; News
+starts as `true` and can be set to `false` by the user. Change one flag at a
+time with a dotted key (`integrations.jira true`) so the others keep their
+values.
 
 ## Tool Discovery
 

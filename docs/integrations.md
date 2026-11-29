@@ -23,9 +23,9 @@ Integrations are controlled by the `integrations` object in
 Set an integration to `false` to disable it. Disabled integrations are
 skipped silently -- no probing, no "unavailable" messages.
 
-The installer auto-detects `gh` CLI availability. Other integrations
-default to `true` and should be set to `false` if you don't have the
-corresponding tool.
+The installer auto-detects `gh` CLI availability. `jira` and `calendar`
+start as `false`; `/valor-setup` turns them on once it has confirmed the
+corresponding tool is connected. `news` starts as `true`.
 
 ## Integration Matrix
 
@@ -79,8 +79,8 @@ gh auth login
 
 **Used for:** Ticket lookup, JQL searches for active/stale/unassigned work.
 
-**Auto-detected:** No -- defaults to `true`. Set to `false` if you don't
-use Jira.
+**Auto-detected:** No -- defaults to `false`. `/valor-setup` (or you, in
+`state.json`) sets it to `true` once the Jira tool is connected.
 
 ### Calendar (`integrations.calendar`)
 
@@ -91,8 +91,8 @@ use Jira.
 **Used for:** Today's meetings, RSVP status, prep suggestions, day-plan
 scheduling, and meeting-notes capture from event attachments at wrap-up.
 
-**Auto-detected:** No -- defaults to `true`. Set to `false` if you don't
-use Google Calendar.
+**Auto-detected:** No -- defaults to `false`. `/valor-setup` (or you, in
+`state.json`) sets it to `true` once the calendar tool is connected.
 
 ### News (`integrations.news`)
 

@@ -297,7 +297,7 @@ un-share anything. Offer:
 Save the answers in one call (the references are local-only, never committed):
 
 ```bash
-python3 ~/.valor/evidence_cli.py state-set one_on_one '{"doc":"<link or name>","format_notes":"","write_mode":"off","staging_doc":"","edit_lessons":[]}'
+python3 ~/.valor/evidence_cli.py state-set --merge one_on_one '{"doc":"<link or name>","format_notes":"","write_mode":"off","staging_doc":"","edit_lessons":[]}'
 ```
 
 If they skip the doc, leave it empty and don't ask about write-back -- prep
@@ -339,9 +339,15 @@ day's gaps and can write the plan back as calendar events. Ask two things:
    see it once, then enabling.
 
 ```bash
-python3 ~/.valor/evidence_cli.py state-set planning \
-  '{"calendar_auto_write": true, "workday_start": "09:00", "workday_end": "18:00", "deep_min_hours": 2, "post_meeting_break_minutes": 15, "block_granularity_minutes": 15, "morning_buffer_minutes": 0}'
+python3 ~/.valor/evidence_cli.py state-set --merge planning \
+  '{"calendar_auto_write": true, "workday_start": "09:00", "workday_end": "18:00"}'
 ```
+
+`--merge` changes only the fields you pass; every other `planning` setting keeps
+its stored value, so re-running setup never resets preferences you were not
+asked about. A single field can also be set with a dotted key, e.g.
+`state-set planning.workday_start 10:00`. `calendar_auto_write` must be a JSON
+boolean (`true`/`false`); anything else is rejected.
 
 `post_meeting_break_minutes` (default 15) reserves a breather after each real
 meeting before the next block is scheduled; `block_granularity_minutes` (default
@@ -370,8 +376,8 @@ schedules:
    a project sync)." Keep the mapping as title-fragment → project name.
 3. Save it (enabled, meeting-derived, flips the day after each sync):
    ```bash
-   python3 ~/.valor/evidence_cli.py state-set project_focus \
-     '{"enabled": true, "mode": "meeting_derived", "flip": "after_sync", "current": "", "syncs": [{"project": "Project A", "match": "Project A Sync"}, {"project": "Project B", "match": "Project B Sync"}], "auto_sync_prep": false, "parked_projects": [], "meeting_catalog": []}'
+   python3 ~/.valor/evidence_cli.py state-set --merge project_focus \
+     '{"enabled": true, "mode": "meeting_derived", "flip": "after_sync", "current": "", "syncs": [{"project": "Project A", "match": "Project A Sync"}, {"project": "Project B", "match": "Project B Sync"}], "auto_sync_prep": false}'
    ```
    If the user already has `project_focus.auto_sync_prep` set, carry that value
    over instead of `false`.
