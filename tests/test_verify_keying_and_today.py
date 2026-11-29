@@ -121,7 +121,7 @@ def test_without_gh_the_lookup_tells_the_agent_the_expected_state(verify_db, mon
     monkeypatch.setattr(verify, "gh_available", lambda: False)
     r = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0, expect_state="open")
     assert r["action"] == "perform_lookup"
-    assert "OPEN" in r["lookup"]["resolved_if"]
+    assert "merged" in r["lookup"]["resolved_if"] and "OPEN" in r["lookup"]["asked"]
     plain = verify.check_artifact("github_pr", "ExampleOrg/repo#8", now=T0)
     assert "merged" in plain["lookup"]["resolved_if"]
 
@@ -271,3 +271,46 @@ def test_export_today_and_the_wrapup_command_use_it(evidence, capsys, monkeypatc
     text = (Path(__file__).resolve().parent.parent / "commands" / "wrapup.md").read_text()
     block = text.split("### 1.3 Evidence Store", 1)[1].split("###", 1)[0]
     assert "evidence_cli.py list --today" in block and "--days" not in block
+
+
+def test_an_old_automatic_drop_is_rechecked_for_an_expected_state(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "CLOSED")
+    verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0)
+    gh_returns(monkeypatch, verify, "OPEN")  # the PR was reopened
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0 + timedelta(days=30),
+                              expect_state="open")
+    assert r["verdict"] == "resolved"
+
+
+def test_reconcile_leaves_a_legacy_bare_row_to_the_agent(verify_db, monkeypatch):
+    import hashlib
+    import sqlite3
+
+    verify, _, _ = verify_db
+    monkeypatch.setattr(verify, "_current_repo", lambda: "ExampleOrg/repo-b")
+    calls = []
+    gh_returns(monkeypatch, verify, "MERGED", calls)
+    conn = sqlite3.connect(verify.DB_PATH)
+    verify.ensure_table(conn)
+    conn.execute(
+        "INSERT INTO claim_verifications (claim_hash, claim_type, identifier, last_verdict, miss_count,"
+        " day_count, frozen, first_seen, created_at, updated_at, metadata) VALUES (?,?,?,?,?,?,?,?,?,?, '{}')",
+        (hashlib.sha1(b"github_pr|#7").hexdigest(), "github_pr", "#7", "unresolved", 2, 2, 0,
+         T0.isoformat(), T0.isoformat(), T0.isoformat()))
+    conn.commit()
+    conn.close()
+    out = verify.reconcile(auto=True, now=T0 + timedelta(days=2))
+    assert calls == [] and out["summary"]["stale_needs_check"] == 1
+    assert out["stale_needs_check"][0]["identifier"] == "#7"
+
+
+def test_reconcile_keeps_the_raw_state_it_just_read(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "OPEN")
+    verify.register_claim("github_pr", "ExampleOrg/repo#5", now=T0)
+    verify.reconcile(auto=True, now=T0 + timedelta(hours=1))
+    calls = []
+    gh_returns(monkeypatch, verify, "OPEN", calls)
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#5", now=T0 + timedelta(hours=2), expect_state="open")
+    assert r["verdict"] == "resolved" and calls == []

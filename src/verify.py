@@ -307,6 +307,8 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
                 dst_checked or datetime.min.replace(tzinfo=timezone.utc)) else dst
             meta = _row_metadata(dst)
             meta.update(_row_metadata(src))
+            # The raw PR state belongs with the verdict it produced (the newer row's).
+            meta["pr_state"] = _row_metadata(newer).get("pr_state")
             conn.execute(
                 """
                 UPDATE claim_verifications SET
@@ -582,8 +584,10 @@ def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = N
             "method": "gh",
             "query": f"gh pr view {identifier} --json state,mergedAt,closedAt",
             "tool_hint": "gh CLI (verify.py checks this automatically when gh is present)",
-            "resolved_if": (f"the PR state is {want.upper()}" if want
-                            else "the PR is merged (closed unmerged -> dropped)"),
+            "resolved_if": "the PR is merged (closed unmerged -> dropped)",
+            **({"asked": f"is the PR {want.upper()}? Answer that from its state, but "
+                         "record the verdict by the rule above (merged -> resolved), "
+                         "never 'resolved' just because the asked state matched"} if want else {}),
         }
     return {"method": "manual", "query": ident, "tool_hint": "no automated path", "resolved_if": "n/a"}
 
@@ -801,7 +805,14 @@ def check_artifact(
     # A drop is the user's decision (or a PR closed unmerged), not a reading
     # that goes stale: trust it forever. Re-checking would let `gh` or a lookup
     # quietly reopen a claim the user already dismissed.
-    if existing and existing.get("last_verdict") == "dropped" and (
+    gh_drop_stale = False
+    if existing and existing.get("last_verdict") == "dropped" and want:
+        # A PR can be reopened: an expected-state question about an automatic drop
+        # is only answered from a recent reading.
+        last_dt = _parse_iso(existing.get("last_checked"))
+        gh_drop_stale = (_row_metadata(existing).get("dropped_by", "user") == "gh"
+                         and (last_dt is None or (now_dt - last_dt) >= timedelta(hours=ttl_hours_for(claim_type, "unresolved"))))
+    if existing and existing.get("last_verdict") == "dropped" and not gh_drop_stale and (
             can_answer or _row_metadata(existing).get("dropped_by", "user") != "gh"):
         verdict, display = answer(existing)
         return {
@@ -1096,7 +1107,7 @@ def _bucket_open_claims(
         meta = _row_metadata(row)
         entry = {
             "claim_type": row["claim_type"],
-            "identifier": canonical_identifier(row["claim_type"], row["identifier"]),
+            "identifier": canonical_identifier(row["claim_type"], row["identifier"], resolve_bare=False),
             "verdict": row["last_verdict"],
             "display": make_display(row, now_dt),
             "day_count": row["day_count"] or 0,
@@ -1155,7 +1166,10 @@ def reconcile(*, auto: bool = True, now: datetime | None = None) -> dict:
     if auto:
         still_stale = []
         for entry in buckets["stale_needs_check"]:
-            if entry["claim_type"] != "github_pr" or not gh_available():
+            if entry["claim_type"] != "github_pr" or not gh_available() \
+                    or entry["identifier"].startswith("#"):
+                # (A legacy bare '#N' row has no repository of its own: leave it to
+                # the agent instead of guessing the current checkout's.)
                 still_stale.append(entry)
                 continue
             gh_result = check_github_pr(entry["identifier"])
@@ -1165,7 +1179,8 @@ def reconcile(*, auto: bool = True, now: datetime | None = None) -> dict:
                 still_stale.append(entry)
                 continue
             recorded = record_result("github_pr", entry["identifier"], verdict, now=now_dt,
-                                     reason=gh_result["detail"].get("reason"), by="gh")
+                                     reason=gh_result["detail"].get("reason"), by="gh",
+                                     pr_state=gh_result["detail"].get("state"))
             buckets["fresh"].append({
                 "claim_type": "github_pr",
                 "identifier": entry["identifier"],
