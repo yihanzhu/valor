@@ -12,8 +12,6 @@
 
 ## Checklist
 
-- [ ] `pytest -q` passes
-- [ ] `ruff check src tests` passes
-- [ ] `python -m compileall src tests` passes
+- [ ] `scripts/verify.sh` passes
 - [ ] Updated docs if user-facing behavior changed
 - [ ] Ran `./install.sh --check` if rules or commands changed

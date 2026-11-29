@@ -266,7 +266,7 @@ python3 ~/.valor/evidence_cli.py add \
   --agent valor-weekly-reflection
 ```
 
-**Good example:** "Weekly reflection: shipped PR #1025 right-boundary fix,
+**Good example:** "Weekly reflection: shipped PR #123 right-boundary fix,
 strongest in autonomy_scope (5 entries), gap in leadership (0 entries).
 Focus next week: review cross-team PR and propose pipeline improvement."
 

@@ -202,7 +202,7 @@ def canonical_identifier(claim_type: str, identifier: str) -> str:
     """Collapse the per-type identifier variants the spec used to tolerate.
 
     The live cache proved that offering formats invites fragmentation
-    (`github_pr|1411` and `github_pr|ExampleOrg/example-repo#1411` forked
+    (`github_pr|123` and `github_pr|ExampleOrg/example-repo#123` forked
     separate day-counters for the same PR). Canonicalize in the runtime so
     wording drift can't fork a counter, whatever the spec says:
 

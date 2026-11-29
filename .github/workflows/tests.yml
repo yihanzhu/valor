@@ -18,21 +18,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dev dependencies
         run: python -m pip install -r requirements-dev.txt
-      - name: Lint
-        run: ruff check src tests scripts examples
-      - name: Run tests
-        run: python -m pytest -q
-      - name: Compile sources
-        run: python -m compileall src tests scripts examples
-      - name: Check version sync
-        run: python scripts/check_version_sync.py
-      - name: Check the demo page's chat actually answers
-        run: node scripts/check_demo_page.mjs
+      - name: Verify (lint, tests, compile, version sync, demo page, hygiene)
+        run: ./scripts/verify.sh
 
   hygiene:
     # Company-info guard: fails if any committed file contains an employer name,
@@ -44,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Scan tracked files for company info

@@ -196,7 +196,7 @@ HOME=~/valor-demo bash install.sh && python3 examples/demo/seed.py ~/valor-demo
 See [examples/demo/README.md](examples/demo/README.md) and
 [examples/demo/DEMO.md](examples/demo/DEMO.md).
 
-Want to see the output before installing anything? [valor.sh/demo](https://valor.sh/demo)
+Want to see the output before installing anything? [valor.yihanzhu.com/demo](https://valor.yihanzhu.com/demo)
 replays a recorded transcript of every workflow from that same profile, and
 embeds a real, fully interactive PR review console you can click through.
 
@@ -288,8 +288,8 @@ Commands:
 Natural language also works:
 
 - "start my day"
-- "review PR #892"
-- "build a review console for #892"
+- "review PR #123"
+- "build a review console for #123"
 - "design doc for PROJ-123"
 - "what did I do this week"
 - "wrap up"
@@ -313,9 +313,7 @@ Development and test setup:
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements-dev.txt
-python3 -m pytest -q
-python3 -m compileall src tests
-python3 scripts/check_version_sync.py   # version strings (manifests, website) match VERSION
+scripts/verify.sh   # CI test-job checks in CI order + hygiene scan (needs Node.js)
 ```
 
 If you are editing installed artifacts locally, you can verify they still match

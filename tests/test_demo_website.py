@@ -20,6 +20,7 @@ DEMO = REPO / "examples" / "demo"
 CAPTURES = DEMO / "captures"
 BUILDER = DEMO / "build_transcripts.py"
 SITE = REPO / "website"
+SITE_ORIGIN = "https://valor.yihanzhu.com"  # the one canonical host for every self-URL
 TRANSCRIPTS = SITE / "demo" / "transcripts.json"
 CONSOLE = SITE / "demo" / "pr-console.html"
 PAGE = SITE / "demo.html"
@@ -171,7 +172,9 @@ def test_demo_page_harness_exists_and_runs_in_ci():
     harness = REPO / "scripts" / "check_demo_page.mjs"
     assert harness.exists()
     workflow = (REPO / ".github" / "workflows" / "tests.yml").read_text()
-    assert "node scripts/check_demo_page.mjs" in workflow
+    assert "scripts/verify.sh" in workflow
+    verify = (REPO / "scripts" / "verify.sh").read_text()
+    assert "node scripts/check_demo_page.mjs" in verify
 
 
 def test_session_graph_is_navigable(transcripts):
@@ -241,7 +244,48 @@ def test_landing_page_no_longer_claims_invented_tickets():
 
 
 def test_sitemap_lists_the_demo_page():
-    assert "https://valor.sh/demo" in (SITE / "sitemap.xml").read_text()
+    assert f"{SITE_ORIGIN}/demo" in (SITE / "sitemap.xml").read_text()
+
+
+def test_every_absolute_self_url_uses_the_site_origin():
+    """The site's canonical host is one value. A hand-typed URL on another host
+    (a parked domain, an old name, a lookalike) must fail here, not ship."""
+    import re
+    from html.parser import HTMLParser
+
+    class Tags(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.tags = []
+
+        def handle_starttag(self, tag, attrs):
+            self.tags.append((tag, dict(attrs)))
+
+    def find(tags, tag, **want):
+        return [
+            a for t, a in tags
+            if t == tag and all(a.get(k) == v for k, v in want.items())
+        ]
+
+    for name, page in (("index.html", ""), ("demo.html", "demo")):
+        p = Tags()
+        p.feed((SITE / name).read_text())
+        expect = f"{SITE_ORIGIN}/{page}"
+        canon = find(p.tags, "link", rel="canonical")
+        assert len(canon) == 1 and canon[0].get("href") == expect, (name, canon)
+        og = find(p.tags, "meta", property="og:url")
+        assert len(og) == 1 and og[0].get("content") == expect, (name, og)
+        for attr, key in (("property", "og:image"), ("name", "twitter:image")):
+            m = find(p.tags, "meta", **{attr: key})
+            assert len(m) == 1 and m[0].get("content") == f"{SITE_ORIGIN}/og.svg", (name, key, m)
+
+    locs = set(re.findall(r"<loc>([^<]+)</loc>", (SITE / "sitemap.xml").read_text()))
+    assert locs == {f"{SITE_ORIGIN}/", f"{SITE_ORIGIN}/demo"}, locs
+    assert (SITE / "robots.txt").read_text().count("Sitemap:") == 1
+    assert f"Sitemap: {SITE_ORIGIN}/sitemap.xml" in (SITE / "robots.txt").read_text()
+    readme = (REPO / "README.md").read_text()
+    assert f"]({SITE_ORIGIN}/demo)" in readme
+    assert "valor.sh" not in readme
 
 
 # --- claim accuracy ------------------------------------------------------

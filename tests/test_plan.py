@@ -612,18 +612,18 @@ def test_junk_priority_entries_are_skipped():
 def test_deep_task_too_big_gets_partial_start_in_focus_window():
     """A 150m deep task whose only real window is the focus block must START
     there (partial block, remainder pushed) — not leave it empty (the
-    2026-06-12 incident: a focus window sat open while the task waited)."""
+    a focus window sat open while the task waited)."""
     events = [
         _mtg("09:00", "10:00"),
         {**_ev("10:00", "12:00", "Focus time"), "type": "focusTime"},
         _ev("12:00", "17:30", "busy"),
     ]
-    r = plan.fit(events, [{"text": "Pre-prod pipeline test implementation",
+    r = plan.fit(events, [{"text": "Staging test implementation",
                            "est_minutes": 150}],
                  now=T("08:30"), workday_start="09:00", workday_end="18:00",
                  deep_min_hours=2, granularity=15)
     assert r["unassigned"] == []
-    blk = next(b for b in r["blocks"] if "Pre-prod" in b["priority"])
+    blk = next(b for b in r["blocks"] if "Staging" in b["priority"])
     assert blk["partial"] is True
     assert blk["minutes"] >= plan.PARTIAL_MIN_MINUTES
     assert blk["remaining_minutes"] == 150 - blk["minutes"]
@@ -633,11 +633,11 @@ def test_deep_task_stays_unassigned_below_partial_minimum():
     """No window >= PARTIAL_MIN_MINUTES -> unassigned as before (a sub-hour
     'start' isn't worth the context switch)."""
     events = [_ev("09:00", "16:45", "busy")]  # leaves only 17:00-18:00? no: 45m + tail
-    r = plan.fit(events, [{"text": "Pre-prod pipeline test implementation",
+    r = plan.fit(events, [{"text": "Staging test implementation",
                            "est_minutes": 150}],
                  now=T("08:30"), workday_start="09:00", workday_end="17:30",
                  deep_min_hours=2, granularity=15)
-    assert [u["priority"] for u in r["unassigned"]] == ["Pre-prod pipeline test implementation"]
+    assert [u["priority"] for u in r["unassigned"]] == ["Staging test implementation"]
     assert all(not b.get("partial") for b in r["blocks"])
 
 

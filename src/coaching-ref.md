@@ -65,7 +65,7 @@ user do, and why does it matter?"
 **Good examples:**
 - "Investigated OOM in data pipeline -- identified unbounded groupBy as root
   cause and proposed partitioned alternative"
-- "Reviewed cross-team PR #412 from Platform team -- caught missing retry
+- "Reviewed cross-team PR #412 from another team -- caught missing retry
   logic in reconnection path"
 
 **Bad examples:**
