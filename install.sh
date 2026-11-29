@@ -67,10 +67,33 @@ resolve_newer_release() {
 
 # Print manual update + pin instructions for a newer release $2 (installed $3, in
 # repo $1). Notify-only: it prints commands for the user to run, never runs them.
+# The printed install command keeps the hosts the user chose: an explicit
+# --target, else the targets recorded in ~/.valor/installed_targets at install
+# time. A bare `bash install.sh` installs into ALL hosts, so it is printed only
+# when all three were installed (or nothing is recorded, i.e. a legacy install).
+update_install_command() {
+    local repo_dir="$1" targets="" t cmd="" n=0
+    if [ "$TARGET_SET" = true ] && [ "$TARGET" != "all" ]; then
+        targets="$TARGET"
+    elif [ "$TARGET_SET" != true ] && [ -f "$VALOR_HOME/installed_targets" ]; then
+        targets="$(grep -E '^(claude-code|codex|cursor)$' "$VALOR_HOME/installed_targets" | sort -u | tr '\n' ' ')"
+    fi
+    for t in $targets; do n=$((n + 1)); done
+    if [ "$n" -eq 0 ] || [ "$n" -ge 3 ]; then
+        echo "bash \"$repo_dir/install.sh\""
+        return 0
+    fi
+    for t in $targets; do
+        [ -n "$cmd" ] && cmd+=" && "
+        cmd+="bash \"$repo_dir/install.sh\" --target $t"
+    done
+    echo "$cmd"
+}
+
 print_update_instructions() {
     local repo_dir="$1" tag="$2" installed="$3"
     echo "A new Valor release is available: $tag (installed: $installed)."
-    echo "  Update:  git -C \"$repo_dir\" fetch --tags && git -C \"$repo_dir\" checkout $tag && bash \"$repo_dir/install.sh\""
+    echo "  Update:  git -C \"$repo_dir\" fetch --tags && git -C \"$repo_dir\" checkout $tag && $(update_install_command "$repo_dir")"
     echo "  Pin:     after checkout, set \"update_check_interval_hours\": 0 in ~/.valor/state.json"
 }
 
@@ -121,6 +144,7 @@ VALOR_VERSION="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "unknown")"
 
 # --- Parse arguments ---
 TARGET="all"
+TARGET_SET=false   # true when --target was given on the command line
 CHECK_ONLY=false
 
 while [ "$#" -gt 0 ]; do
@@ -132,6 +156,7 @@ while [ "$#" -gt 0 ]; do
                 exit 1
             fi
             TARGET="$1"
+            TARGET_SET=true
             ;;
         --check)
             CHECK_ONLY=true
@@ -225,40 +250,28 @@ detect_integrations() {
     echo "{\"github\": $github, \"jira\": true, \"calendar\": true, \"news\": true}"
 }
 
-# --- Shared sed transforms for non-Claude-Code targets (stdin -> stdout) ---
-# Adding a new command? Update COMMAND_MAP above and add one line here.
+# --- Transforms for non-Claude-Code targets (stdin -> stdout) ---
+# Both are built from COMMAND_MAP, so a new command needs no edit here.
+# `/valor-x` is rewritten only when it is NOT followed by a path character, so
+# the skill paths written by apply_rule_transforms are never rewritten again.
 apply_shared_transforms() {
-    sed \
-        -e 's|/valor-briefing|valor-morning-briefing skill|g' \
-        -e 's|/valor-pr-review|valor-pr-review-coach skill|g' \
-        -e 's|/valor-design-doc|valor-design-doc-coach skill|g' \
-        -e 's|/valor-weekly|valor-weekly-reflection skill|g' \
-        -e 's|/valor-wrapup|valor-evening-wrapup skill|g' \
-        -e 's|/valor-sync-prep|valor-sync-prep skill|g' \
-        -e 's|/valor-reflection|valor-performance-reflection skill|g' \
-        -e 's|/valor-upward-feedback|valor-upward-feedback skill|g' \
-        -e 's|/valor-prep|valor-prep skill|g' \
-        -e 's|/valor-setup|valor-setup skill|g' \
-        -e 's|/valor-pr-console|valor-pr-review-console skill|g' \
-        -e 's|Bash tool|Shell tool|g'
+    local args=(-E) entry cc_name skill_name
+    for entry in "${COMMAND_MAP[@]}"; do
+        IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
+        args+=(-e "s#/${cc_name}([^A-Za-z0-9_/-]|\$)#${skill_name} skill\\1#g")
+    done
+    args+=(-e 's#Bash tool#Shell tool#g')
+    sed "${args[@]}"
 }
 
 # --- Backtick command references -> skill paths for a target dir (stdin -> stdout) ---
-# Run BEFORE apply_shared_transforms so the more specific patterns match first.
 apply_rule_transforms() {
-    local target_dir="$1"
-    sed \
-        -e "s|\`/valor-briefing\` command|\`~/$target_dir/skills/valor-morning-briefing/SKILL.md\`|g" \
-        -e "s|\`/valor-pr-review\` command|\`~/$target_dir/skills/valor-pr-review-coach/SKILL.md\`|g" \
-        -e "s|\`/valor-design-doc\` command|\`~/$target_dir/skills/valor-design-doc-coach/SKILL.md\`|g" \
-        -e "s|\`/valor-weekly\` command|\`~/$target_dir/skills/valor-weekly-reflection/SKILL.md\`|g" \
-        -e "s|\`/valor-wrapup\` command|\`~/$target_dir/skills/valor-evening-wrapup/SKILL.md\`|g" \
-        -e "s|\`/valor-sync-prep\` command|\`~/$target_dir/skills/valor-sync-prep/SKILL.md\`|g" \
-        -e "s|\`/valor-reflection\` command|\`~/$target_dir/skills/valor-performance-reflection/SKILL.md\`|g" \
-        -e "s|\`/valor-upward-feedback\` command|\`~/$target_dir/skills/valor-upward-feedback/SKILL.md\`|g" \
-        -e "s|\`/valor-prep\` command|\`~/$target_dir/skills/valor-prep/SKILL.md\`|g" \
-        -e "s|\`/valor-setup\` command|\`~/$target_dir/skills/valor-setup/SKILL.md\`|g" \
-        -e "s|\`/valor-pr-console\` command|\`~/$target_dir/skills/valor-pr-review-console/SKILL.md\`|g"
+    local target_dir="$1" args=(-E) entry cc_name skill_name
+    for entry in "${COMMAND_MAP[@]}"; do
+        IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
+        args+=(-e "s#\`/${cc_name}\` command#\`~/${target_dir}/skills/${skill_name}/SKILL.md\`#g")
+    done
+    sed "${args[@]}"
 }
 
 # --- Generate Cursor .mdc from the universal agent rule ---
@@ -335,6 +348,10 @@ check_drift() {
         if [ ! -f "$dst" ]; then
             echo "[MISSING] $dst"
             drift_count=$((drift_count + 1))
+        elif [ "$(basename "$dst")" = "career_framework.md" ]; then
+            # The user's own file: install keeps it and users customise it, so
+            # only its existence is checked, never its bytes.
+            echo "[OK]      $dst (yours; not compared)"
         elif ! diff -q "$src" "$dst" > /dev/null 2>&1; then
             echo "[DRIFT]   $dst"
             drift_count=$((drift_count + 1))
@@ -675,6 +692,37 @@ prune_orphans() {
     fi
 }
 
+# Remember which hosts Valor is installed in, so the printed update command can
+# keep them (see update_install_command).
+record_installed_target() {
+    local t="$1" f="$VALOR_HOME/installed_targets"
+    mkdir -p "$VALOR_HOME"
+    { [ -f "$f" ] && cat "$f"; echo "$t"; } 2>/dev/null | grep -E '^(claude-code|codex|cursor)$' | sort -u > "$f.tmp" || true
+    mv "$f.tmp" "$f"
+}
+
+# Remove the Valor block (BEGIN..END marker lines) from $1 before it is rewritten.
+# Both markers must be present, BEGIN first. If BEGIN has no END after it, the
+# file is left UNCHANGED and this fails: deleting from BEGIN to end of file would
+# destroy the user's own lines.
+VALOR_MARK_S="# --- BEGIN VALOR ---"
+VALOR_MARK_E="# --- END VALOR ---"
+strip_valor_block() {
+    local file="$1" s e tmp
+    [ -f "$file" ] || return 0
+    while grep -qF -- "$VALOR_MARK_S" "$file"; do
+        s=$(grep -nF -- "$VALOR_MARK_S" "$file" | head -1 | cut -d: -f1)
+        e=$(awk -v s="$s" -v m="$VALOR_MARK_E" 'NR>s && index($0,m){print NR; exit}' "$file")
+        if [ -z "$e" ]; then
+            echo "  [STOP] $file has a '$VALOR_MARK_S' line but no '$VALOR_MARK_E' after it." >&2
+            echo "         Left the file unchanged. Add the END line (or remove the BEGIN line), then re-run." >&2
+            return 1
+        fi
+        tmp=$(mktemp)
+        sed "${s},${e}d" "$file" > "$tmp" && mv "$tmp" "$file"
+    done
+}
+
 install_target_compact() {
     local t="$1"
     local label=""
@@ -687,14 +735,8 @@ install_target_compact() {
             local ccmds="$cdir/commands"
             mkdir -p "$cdir" "$ccmds"
 
-            local marker_s="# --- BEGIN VALOR ---"
-            local marker_e="# --- END VALOR ---"
-            if [ -f "$cdir/CLAUDE.md" ] && grep -q "$marker_s" "$cdir/CLAUDE.md" 2>/dev/null; then
-                local tmp_f
-                tmp_f=$(mktemp)
-                sed "/$marker_s/,/$marker_e/d" "$cdir/CLAUDE.md" > "$tmp_f"
-                mv "$tmp_f" "$cdir/CLAUDE.md"
-            fi
+            local marker_s="$VALOR_MARK_S" marker_e="$VALOR_MARK_E"
+            strip_valor_block "$cdir/CLAUDE.md" || exit 1
             { echo ""; echo "$marker_s"; cat "$RULE_SOURCE"; echo "$marker_e"; } >> "$cdir/CLAUDE.md"
 
             for entry in "${COMMAND_MAP[@]}"; do
@@ -713,14 +755,8 @@ install_target_compact() {
             local cskills="$cdir/skills"
             mkdir -p "$cdir"
 
-            local marker_s="# --- BEGIN VALOR ---"
-            local marker_e="# --- END VALOR ---"
-            if [ -f "$cdir/AGENTS.md" ] && grep -q "$marker_s" "$cdir/AGENTS.md" 2>/dev/null; then
-                local tmp_f
-                tmp_f=$(mktemp)
-                sed "/$marker_s/,/$marker_e/d" "$cdir/AGENTS.md" > "$tmp_f"
-                mv "$tmp_f" "$cdir/AGENTS.md"
-            fi
+            local marker_s="$VALOR_MARK_S" marker_e="$VALOR_MARK_E"
+            strip_valor_block "$cdir/AGENTS.md" || exit 1
             { echo ""; echo "$marker_s"; generate_codex_rule_content "$RULE_SOURCE"; echo "$marker_e"; } >> "$cdir/AGENTS.md"
 
             for entry in "${COMMAND_MAP[@]}"; do
@@ -756,6 +792,7 @@ install_target_compact() {
             echo "  [OK] $cmd_count skills -> ~/.cursor/skills/"
             ;;
     esac
+    record_installed_target "$t"
 }
 
 # Run check_drift for a target, only print DRIFT/MISSING lines (silent if clean)
