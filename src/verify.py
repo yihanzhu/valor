@@ -200,7 +200,7 @@ def ttl_hours_for(claim_type: str, verdict: str | None = None) -> int:
 _JIRA_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]+-\d+$")
 
 
-def canonical_identifier(claim_type: str, identifier: str) -> str:
+def canonical_identifier(claim_type: str, identifier: str, *, resolve_bare: bool = True) -> str:
     """Collapse the per-type identifier variants the spec used to tolerate.
 
     The live cache proved that offering formats invites fragmentation
@@ -218,7 +218,7 @@ def canonical_identifier(claim_type: str, identifier: str) -> str:
     if claim_type == "github_pr":
         owner = _read_state().get("github_owner", "")
         repo_spec, num = _parse_pr_identifier(ident, owner)
-        if num and not repo_spec:
+        if num and not repo_spec and resolve_bare:
             # A bare number means "this repository" (that is where `gh pr view`
             # looks it up), so key it by that repository: PR 7 of two repos must
             # not share one verdict. Outside a GitHub checkout it stays '#N'.
@@ -248,15 +248,15 @@ def _current_repo() -> str:
     return _repo_of(os.getcwd())
 
 
-def normalize_identifier(claim_type: str, identifier: str) -> str:
+def normalize_identifier(claim_type: str, identifier: str, *, resolve_bare: bool = True) -> str:
     """Stable, case-insensitive identity so the same claim accumulates across
     runs instead of forking a new counter every time the wording drifts."""
-    norm = canonical_identifier(claim_type, identifier).lower()
+    norm = canonical_identifier(claim_type, identifier, resolve_bare=resolve_bare).lower()
     return f"{claim_type}|{norm}"
 
 
-def claim_hash(claim_type: str, identifier: str) -> str:
-    key = normalize_identifier(claim_type, identifier)
+def claim_hash(claim_type: str, identifier: str, *, resolve_bare: bool = True) -> str:
+    key = normalize_identifier(claim_type, identifier, resolve_bare=resolve_bare)
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
@@ -327,10 +327,12 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
             conn.execute("DELETE FROM claim_verifications WHERE claim_hash = ?", (src["claim_hash"],))
         healed.append({"from": src["identifier"], "into": canonical_id})
 
-    # Pass 1: re-hash every row under current canonicalization.
+    # Pass 1: re-hash every row under current canonicalization. A legacy bare
+    # '#N' row is NOT assigned to whatever checkout happens to be current (it may
+    # belong to another repository); pass 2 handles it.
     for row in rows:
-        canonical_id = canonical_identifier(row["claim_type"], row["identifier"])
-        chash = claim_hash(row["claim_type"], row["identifier"])
+        canonical_id = canonical_identifier(row["claim_type"], row["identifier"], resolve_bare=False)
+        chash = claim_hash(row["claim_type"], row["identifier"], resolve_bare=False)
         if chash != row["claim_hash"]:
             dst = _fetch_row(conn, chash)
             _merge(row, chash, dict(dst) if dst else None, canonical_id)
@@ -464,8 +466,23 @@ def _run_gh(args: list[str]) -> dict | None:
         return None
 
 
+_EXPECT_STATES = ("merged", "closed", "open")
+
+
 def _norm_expect(expect_state: str | None) -> str | None:
-    return (expect_state or "").strip().lower() or None
+    """Normalised expected PR state, or None. Anything else is an error: a typo
+    must not silently turn into the default check."""
+    want = (expect_state or "").strip().lower()
+    if not want:
+        return None
+    if want not in _EXPECT_STATES:
+        raise ValueError(f"invalid expect_state '{expect_state}' (choose from: {', '.join(_EXPECT_STATES)})")
+    return want
+
+
+def _verdict_for_expectation(pr_state: str, want: str) -> str:
+    """The per-request answer, judged from the PR's raw state (never cached)."""
+    return "resolved" if (pr_state or "").upper() == want.upper() else "unresolved"
 
 
 def check_github_pr(identifier: str, expect_state: str | None = None) -> dict:
@@ -493,8 +510,9 @@ def check_github_pr(identifier: str, expect_state: str | None = None) -> dict:
 
     state = (data.get("state") or "").upper()  # OPEN | MERGED | CLOSED
     detail = {"state": state, "title": data.get("title"), "url": data.get("url")}
-    if expect_state:
-        verdict = "resolved" if state == expect_state.upper() else "unresolved"
+    want = _norm_expect(expect_state)
+    if want:
+        verdict = _verdict_for_expectation(state, want)
     elif state == "MERGED":
         verdict = "resolved"
     elif state == "CLOSED":
@@ -506,7 +524,8 @@ def check_github_pr(identifier: str, expect_state: str | None = None) -> dict:
 
 
 # --- Lookup directives (MCP-backed types) --------------------------------
-def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = None) -> dict:
+def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = None,
+                     expect_state: str | None = None) -> dict:
     """What the agent should run to verify an MCP-backed claim type.
 
     When the claim was registered with a recipe (channel/recipient/keywords
@@ -558,11 +577,13 @@ def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = N
             "resolved_if": "a matching doc exists",
         }
     if claim_type == "github_pr":
+        want = (expect_state or "").strip().lower()
         return {
             "method": "gh",
             "query": f"gh pr view {identifier} --json state,mergedAt,closedAt",
             "tool_hint": "gh CLI (verify.py checks this automatically when gh is present)",
-            "resolved_if": "the PR is merged (closed unmerged -> dropped)",
+            "resolved_if": (f"the PR state is {want.upper()}" if want
+                            else "the PR is merged (closed unmerged -> dropped)"),
         }
     return {"method": "manual", "query": ident, "tool_hint": "no automated path", "resolved_if": "n/a"}
 
@@ -577,12 +598,14 @@ def record_result(
     increment: int = 1,
     reason: str | None = None,
     by: str = "user",
-    expect_state=None,
+    pr_state=None,
 ) -> dict:
     """Persist a verdict and advance the state machine. Returns the new state.
 
-    `expect_state` (github_pr, by="gh" only) records which PR state the verdict
-    was judged against, so a cached verdict is reused only for the same question.
+    The stored verdict always has the DEFAULT meaning (merged -> resolved, closed
+    unmerged -> dropped, open -> unresolved). For a `gh` result, `pr_state` keeps
+    the PR's raw state so a request with an expected state is answered from it per
+    request. Any other writer clears it: a manual verdict says nothing about it.
 
     State machine (cumulative counters -- locked decision #3):
       resolved   -> verified=1, clear counters, stamp resolved_at, unfreeze.
@@ -607,6 +630,9 @@ def record_result(
     # double-counts (or two distinct local days collapse into one).
     today = now_dt.astimezone().date().isoformat()
     chash = claim_hash(claim_type, identifier)
+    # Store the qualified form: a bare '#N' is this checkout's repository, and the
+    # row must not be re-assigned to a different checkout by a later heal.
+    identifier = canonical_identifier(claim_type, identifier)
 
     conn = get_conn()
     ensure_table(conn)
@@ -684,8 +710,11 @@ def record_result(
             resolved_at, first_seen, created_at, now_iso, "{}",
         ),
     )
-    if by == "gh" and claim_type in AUTO_TYPES:
-        _merge_metadata(conn, chash, {"expect_state": _norm_expect(expect_state)})
+    if claim_type in AUTO_TYPES:
+        _merge_metadata(conn, chash, {"pr_state": (pr_state or None) if by == "gh" else None})
+    if result == "dropped" and by != "gh" and (existing or {}).get("last_verdict") == "dropped":
+        # The user now owns an earlier automatic drop.
+        _merge_metadata(conn, chash, {"dropped_by": by})
     if result == "dropped":
         if (existing or {}).get("last_verdict") != "dropped":
             # A fresh drop: carry-write shows it once (dropped_rendered_on unset).
@@ -754,23 +783,33 @@ def check_artifact(
     ttl = ttl_hours_for(claim_type, (existing or {}).get("last_verdict"))
     base["ttl_hours"] = ttl
 
-    # A cached verdict answers ONE question. A `gh` verdict judged against another
-    # expected PR state ("open" vs "merged") must not be reused for this request.
+    # The stored verdict has the DEFAULT meaning. A request with an expected PR
+    # state ("open", "closed", "merged") is answered per request from the PR's raw
+    # state kept by the last `gh` check; with no raw state to judge from, the cache
+    # cannot answer it and a live check runs.
     want = _norm_expect(expect_state) if claim_type in AUTO_TYPES else None
-    same_question = (claim_type not in AUTO_TYPES) or (meta.get("expect_state") == want)
+    pr_state = meta.get("pr_state") if claim_type in AUTO_TYPES else None
+    can_answer = want is None or bool(pr_state)
+
+    def answer(row: dict) -> tuple[str, str]:
+        """(verdict, display) for THIS request from a cached row."""
+        if want is None or row.get("last_verdict") == "dropped" and _row_metadata(row).get("dropped_by", "user") != "gh":
+            return row["last_verdict"], make_display(row, now_dt)
+        v = _verdict_for_expectation(pr_state, want)
+        return v, make_display({**row, "last_verdict": v}, now_dt)
 
     # A drop is the user's decision (or a PR closed unmerged), not a reading
     # that goes stale: trust it forever. Re-checking would let `gh` or a lookup
-    # quietly reopen a claim the user already dismissed. (A drop `gh` made while
-    # judging a different expected state is not the user's decision.)
+    # quietly reopen a claim the user already dismissed.
     if existing and existing.get("last_verdict") == "dropped" and (
-            same_question or meta.get("dropped_by") != "gh"):
+            can_answer or _row_metadata(existing).get("dropped_by", "user") != "gh"):
+        verdict, display = answer(existing)
         return {
             **base,
-            "status": "dropped",
+            "status": "dropped" if verdict == "dropped" else "cached",
             "action": "trust",
-            "verdict": "dropped",
-            "display": make_display(existing, now_dt),
+            "verdict": verdict,
+            "display": display,
             "day_count": existing["day_count"],
             "miss_count": existing["miss_count"],
             "frozen": False,
@@ -779,18 +818,19 @@ def check_artifact(
 
     # Is the cached verdict still fresh?
     fresh = False
-    if existing and same_question and existing.get("last_verdict") in ("resolved", "unresolved"):
+    if existing and can_answer and existing.get("last_verdict") in ("resolved", "unresolved"):
         last_dt = _parse_iso(existing.get("last_checked"))
         if last_dt is not None and (now_dt - last_dt) < timedelta(hours=ttl):
             fresh = True
 
     if fresh:
+        verdict, display = answer(existing)
         return {
             **base,
             "status": "cached",
             "action": "trust",
-            "verdict": existing["last_verdict"],
-            "display": make_display(existing, now_dt),
+            "verdict": verdict,
+            "display": display,
             "day_count": existing["day_count"],
             "miss_count": existing["miss_count"],
             "frozen": bool(existing["frozen"]),
@@ -815,11 +855,18 @@ def check_artifact(
 
     # Stale / never-checked / last was unverified. Try to auto-resolve GitHub.
     if claim_type in AUTO_TYPES and auto:
-        gh_result = check_github_pr(identifier, expect_state=expect_state)
+        # Ask `gh` with the qualified identifier (so a GH_REPO override cannot
+        # point a bare number at another repository), record the DEFAULT-meaning
+        # verdict plus the raw PR state, then answer this request from that state.
+        gh_result = check_github_pr(canonical_identifier(claim_type, identifier))
         verdict = gh_result["verdict"]
         recorded = record_result(claim_type, identifier, verdict, now=now,
                                  reason=gh_result["detail"].get("reason"), by="gh",
-                                 expect_state=expect_state)
+                                 pr_state=gh_result["detail"].get("state"))
+        shown_verdict, shown_display = verdict, recorded["display"]
+        if want and verdict != "unverified" and gh_result["detail"].get("state"):
+            shown_verdict = _verdict_for_expectation(gh_result["detail"]["state"], want)
+            shown_display = make_display({**recorded, "last_verdict": shown_verdict}, now_dt)
         # Only a definitive verdict (resolved/unresolved/dropped) counts as "checked".
         # An unverified verdict means the lookup couldn't confirm anything (gh
         # missing, lookup error, no PR number); demote to a needs_lookup so the
@@ -836,14 +883,14 @@ def check_artifact(
                 "frozen": bool(recorded["frozen"]),
                 "fresh": False,
                 "detail": gh_result.get("detail", {}),
-                "lookup": lookup_directive(claim_type, identifier, meta),
+                "lookup": lookup_directive(claim_type, identifier, meta, expect_state=want),
             }
         return {
             **base,
             "status": "checked",
             "action": "checked",
-            "verdict": verdict,
-            "display": recorded["display"],
+            "verdict": shown_verdict,
+            "display": shown_display,
             "day_count": recorded["day_count"],
             "miss_count": recorded["miss_count"],
             "frozen": bool(recorded["frozen"]),
@@ -863,7 +910,7 @@ def check_artifact(
         "miss_count": existing["miss_count"] if existing else 0,
         "frozen": bool(existing["frozen"]) if existing else False,
         "fresh": False,
-        "lookup": lookup_directive(claim_type, identifier, meta),
+        "lookup": lookup_directive(claim_type, identifier, meta, expect_state=want),
     }
 
 
@@ -1470,7 +1517,8 @@ def main() -> None:
     p_check = sub.add_parser("check", help="Check a claim (cache-first; auto-resolves GitHub)")
     p_check.add_argument("--type", required=True, choices=CLAIM_TYPES)
     p_check.add_argument("--id", required=True, help="Claim identifier (see `types`)")
-    p_check.add_argument("--expect-state", default=None,
+    p_check.add_argument("--expect-state", default=None, type=lambda v: v.strip().lower(),
+                         choices=_EXPECT_STATES,
                          help="GitHub only: require a specific state (merged|closed|open)")
     p_check.add_argument("--no-auto", action="store_true",
                          help="Do not auto-resolve via gh; always return needs_lookup")

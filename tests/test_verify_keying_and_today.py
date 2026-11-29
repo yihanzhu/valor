@@ -23,8 +23,15 @@ def gh_returns(monkeypatch, verify, state, calls=None):
     monkeypatch.setattr(verify, "_run_gh", fake)
 
 
-# --- D11: the expected state is part of the question ---------------------------
-def test_a_verdict_for_expect_open_is_not_reused_for_expect_merged(verify_db, monkeypatch):
+# --- D11: an expected state is judged per request from the raw PR state ----------
+def _rows(verify):
+    import sqlite3
+    c = sqlite3.connect(verify.DB_PATH)
+    c.row_factory = sqlite3.Row
+    return [dict(r) for r in c.execute("SELECT * FROM claim_verifications")]
+
+
+def test_an_expectation_is_answered_per_request_from_the_raw_state(verify_db, monkeypatch):
     verify, _, _ = verify_db
     calls = []
     gh_returns(monkeypatch, verify, "OPEN", calls)
@@ -32,31 +39,114 @@ def test_a_verdict_for_expect_open_is_not_reused_for_expect_merged(verify_db, mo
     assert first["verdict"] == "resolved"
     second = verify.check_artifact("github_pr", "ExampleOrg/repo#7",
                                    now=T0 + timedelta(minutes=1), expect_state="merged")
-    assert second["status"] != "cached"
-    assert second["verdict"] == "unresolved"  # the PR is open, not merged
-    assert len(calls) == 2
+    assert second["status"] == "cached" and second["verdict"] == "unresolved"
+    third = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0 + timedelta(minutes=2))
+    assert third["status"] == "cached" and third["verdict"] == "unresolved"  # default meaning
+    assert len(calls) == 1  # one live check served all three questions
 
 
-def test_the_same_question_is_still_served_from_the_cache(verify_db, monkeypatch):
+def test_the_stored_verdict_keeps_its_default_meaning_for_reconcile(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "MERGED")
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0, expect_state="open")
+    assert r["verdict"] == "unresolved" and r["action"] == "checked"
+    (row,) = _rows(verify)
+    assert row["last_verdict"] == "resolved"  # merged -> resolved, whatever was asked
+    monkeypatch.setattr(verify, "gh_available", lambda: False)
+    out = verify.reconcile(auto=False, now=T0 + timedelta(minutes=1))
+    assert out["summary"]["stale_needs_check"] == 0 and out["summary"]["fresh"] == 0  # resolved: not open
+
+
+def test_an_open_pr_checked_for_open_is_not_marked_done_by_the_stored_verdict(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "OPEN")
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0, expect_state="open")
+    assert r["verdict"] == "resolved"
+    (row,) = _rows(verify)
+    assert row["last_verdict"] == "unresolved"
+
+
+def test_a_manual_record_clears_the_raw_state_so_the_next_expectation_rechecks(verify_db, monkeypatch):
     verify, _, _ = verify_db
     calls = []
-    gh_returns(monkeypatch, verify, "MERGED", calls)
-    verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0)
-    again = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0 + timedelta(minutes=1))
-    assert again["status"] == "cached" and len(calls) == 1
-    verify.check_artifact("github_pr", "ExampleOrg/repo#8", now=T0, expect_state="merged")
-    again = verify.check_artifact("github_pr", "ExampleOrg/repo#8", now=T0 + timedelta(minutes=1),
-                                  expect_state="MERGED")  # case does not make a new question
-    assert again["status"] == "cached"
+    gh_returns(monkeypatch, verify, "OPEN", calls)
+    verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0, expect_state="open")
+    verify.record_result("github_pr", "ExampleOrg/repo#7", "unresolved", now=T0 + timedelta(minutes=1))
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0 + timedelta(minutes=2),
+                              expect_state="open")
+    assert r["verdict"] == "resolved" and len(calls) == 2
 
 
-def test_a_pr_dropped_while_judging_another_state_is_rechecked(verify_db, monkeypatch):
+def test_a_user_drop_of_an_auto_dropped_pr_is_never_reopened(verify_db, monkeypatch):
     verify, _, _ = verify_db
     gh_returns(monkeypatch, verify, "CLOSED")
     assert verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0)["verdict"] == "dropped"
+    verify.record_result("github_pr", "ExampleOrg/repo#9", "dropped", now=T0 + timedelta(minutes=1),
+                         reason="not mine", by="user")
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0 + timedelta(minutes=2),
+                              expect_state="closed")
+    assert r["verdict"] == "dropped" and r["status"] == "dropped"
+
+
+def test_a_gh_drop_answers_an_expectation_from_the_raw_state(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "CLOSED")
+    verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0)
     r = verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0 + timedelta(minutes=1),
                               expect_state="closed")
-    assert r["verdict"] == "resolved"  # not the stale "dropped"
+    assert r["verdict"] == "resolved"
+
+
+def test_a_legacy_row_without_a_raw_state_is_rechecked_for_an_expectation(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    calls = []
+    gh_returns(monkeypatch, verify, "OPEN", calls)
+    verify.record_result("github_pr", "ExampleOrg/repo#7", "unresolved", now=T0)  # manual: no raw state
+    default = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0 + timedelta(minutes=1))
+    assert default["status"] == "cached" and calls == []  # default checks still use the cache
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0 + timedelta(minutes=2),
+                              expect_state=" Open ")
+    assert r["verdict"] == "resolved" and len(calls) == 1  # whitespace/case do not matter
+
+
+def test_an_invalid_expectation_is_an_error_not_a_default_check(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "OPEN")
+    with pytest.raises(ValueError, match="expect_state"):
+        verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0, expect_state="mergd")
+
+
+def test_without_gh_the_lookup_tells_the_agent_the_expected_state(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    monkeypatch.setattr(verify, "gh_available", lambda: False)
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#7", now=T0, expect_state="open")
+    assert r["action"] == "perform_lookup"
+    assert "OPEN" in r["lookup"]["resolved_if"]
+    plain = verify.check_artifact("github_pr", "ExampleOrg/repo#8", now=T0)
+    assert "merged" in plain["lookup"]["resolved_if"]
+
+
+def test_a_bare_number_is_checked_with_the_qualified_repository(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    monkeypatch.setattr(verify, "_current_repo", lambda: "ExampleOrg/repo-a")
+    calls = []
+    gh_returns(monkeypatch, verify, "OPEN", calls)
+    verify.check_artifact("github_pr", "#7", now=T0)
+    assert "--repo" in calls[0] and "ExampleOrg/repo-a" in calls[0]
+    (row,) = _rows(verify)
+    assert row["identifier"] == "ExampleOrg/repo-a#7"
+
+
+def test_a_row_recorded_in_one_checkout_is_not_healed_into_another(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    monkeypatch.setattr(verify, "_current_repo", lambda: "ExampleOrg/repo-a")
+    verify.record_result("github_pr", "#7", "unresolved", now=T0)
+    monkeypatch.setattr(verify, "_current_repo", lambda: "ExampleOrg/repo-b")
+    verify.reconcile(auto=False, now=T0 + timedelta(days=1))
+    ids = sorted(r["identifier"] for r in _rows(verify))
+    assert ids == ["ExampleOrg/repo-a#7"]
+    verify.record_result("github_pr", "#7", "unresolved", now=T0 + timedelta(days=1))
+    assert sorted(r["identifier"] for r in _rows(verify)) == ["ExampleOrg/repo-a#7", "ExampleOrg/repo-b#7"]
 
 
 # --- D11: a bare number means "this repository" --------------------------------
@@ -105,7 +195,9 @@ def test_reconcile_does_nothing_when_verification_is_off(verify_db, monkeypatch)
     calls = []
     gh_returns(monkeypatch, verify, "MERGED", calls)
     verify.register_claim("github_pr", "ExampleOrg/repo#5", now=T0)
+    verify.register_claim("slack", "notes blurb", confirm_only=True, now=T0)  # surfacing would write
     before = verify.get_claim("github_pr", "ExampleOrg/repo#5")
+    before_slack = verify.get_claim("slack", "notes blurb")
     state = json.loads(state_path.read_text())
     state["verification"]["enabled"] = False
     state_path.write_text(json.dumps(state))
@@ -114,6 +206,7 @@ def test_reconcile_does_nothing_when_verification_is_off(verify_db, monkeypatch)
         "fresh": 0, "stale_needs_check": 0, "unverifiable": 0, "healed": 0}
     assert calls == []
     assert verify.get_claim("github_pr", "ExampleOrg/repo#5") == before
+    assert verify.get_claim("slack", "notes blurb") == before_slack
 
 
 # --- D13 -----------------------------------------------------------------------
@@ -127,13 +220,28 @@ def evidence(tmp_path, monkeypatch):
     return home
 
 
+def _freeze_local_date(monkeypatch):
+    """Pin 'now' to 23:30 local on a fixed day, where the UTC date can differ."""
+    import datetime as dt
+
+    fixed = dt.datetime(2026, 6, 10, 23, 30).astimezone()
+
+    class FrozenDT(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed if tz is None else fixed.astimezone(tz)
+
+    monkeypatch.setattr(cli, "datetime", FrozenDT)
+    return fixed.date()
+
+
 def _add(statement, day):
     cli.cmd_add(argparse.Namespace(activity="code_written", competency="subject_matter",
                                    statement=statement, agent="t", date=day, metadata=None))
 
 
-def test_list_today_excludes_yesterday_but_days_one_includes_it(evidence, capsys):
-    today = datetime.now().astimezone().date()
+def test_list_today_excludes_yesterday_but_days_one_includes_it(evidence, capsys, monkeypatch):
+    today = _freeze_local_date(monkeypatch)
     _add("today work", today.isoformat())
     _add("yesterday work", (today - timedelta(days=1)).isoformat())
     capsys.readouterr()
@@ -150,8 +258,8 @@ def test_list_today_excludes_yesterday_but_days_one_includes_it(evidence, capsys
     assert sorted(run(days=1)) == ["today work", "yesterday work"]
 
 
-def test_export_today_and_the_wrapup_command_use_it(evidence, capsys):
-    today = datetime.now().astimezone().date()
+def test_export_today_and_the_wrapup_command_use_it(evidence, capsys, monkeypatch):
+    today = _freeze_local_date(monkeypatch)
     _add("today work", today.isoformat())
     _add("old work", (today - timedelta(days=3)).isoformat())
     capsys.readouterr()
