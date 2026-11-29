@@ -153,8 +153,7 @@ If the reflection produced a genuine synthesis worth keeping (per the ambient
 coaching rules), record one entry — otherwise skip:
 
 ```bash
-python3 ~/.valor/evidence_cli.py add \
-  --activity performance_reflection_completed \
+python3 ~/.valor/evidence_cli.py routine-done --slot reflection \
   --competency autonomy_scope \
   --statement "Half-year reflection: [top impact theme], strongest in [competency]; [N] items flagged to confirm." \
   --agent valor-reflection
