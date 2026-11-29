@@ -139,10 +139,17 @@ def test_installer_syncs_verify_script():
     assert 'src/verify.py" "$VALOR_HOME/verify.py' in text
 
 
+def _fresh_state():
+    """What a fresh install holds: every default comes from evidence_cli."""
+    import src.evidence_cli as cli
+
+    return cli._migrate_state_in_memory({})
+
+
 def test_installer_seeds_verification_state():
-    text = Path("install.sh").read_text()
-    assert '"verification"' in text
-    assert '"escalate_in_one_on_one"' in text
+    state = _fresh_state()
+    assert state["verification"]["enabled"] is True
+    assert state["escalate_in_one_on_one"] == []
 
 
 # --- Day-planning wiring (Phase 2) ---
@@ -171,9 +178,7 @@ def test_installer_syncs_plan_script():
 
 
 def test_installer_seeds_planning_state():
-    text = Path("install.sh").read_text()
-    assert '"planning"' in text
-    assert '"calendar_auto_write"' in text
+    assert "calendar_auto_write" in _fresh_state()["planning"]
 
 
 def test_day_plan_write_is_private():
@@ -231,15 +236,13 @@ def test_paste_ready_output_is_plain_text(cmd):
 
 
 def test_installer_seeds_one_on_one_state():
-    text = Path("install.sh").read_text()
-    assert '"one_on_one"' in text
+    assert _fresh_state()["one_on_one"]["write_mode"] == "off"
 
 
 def test_installer_seeds_prioritization_state():
-    text = Path("install.sh").read_text()
-    assert '"prioritization"' in text
-    assert '"week_goals"' in text
-    assert '"standing_rules"' in text
+    state = _fresh_state()
+    assert state["prioritization"]["week_goals"] == []
+    assert state["standing_rules"] == []
 
 
 def test_tasks_command_retired():
@@ -417,13 +420,19 @@ def test_install_script_syntax():
 def test_install_script_contains_integrations():
     text = Path("install.sh").read_text()
     assert "detect_integrations" in text
-    assert '"integrations"' in text
+    assert "--integrations" in text  # detected integrations are passed to the migrator
 
 
-def test_state_json_template_exists_in_installer():
-    """install.sh should contain the state.json template marker."""
-    text = Path("install.sh").read_text()
-    assert "STATEJSON" in text, "install.sh should contain the state template"
+def test_installers_carry_no_state_defaults_and_call_the_migrator():
+    """state.json defaults live in evidence_cli.DEFAULT_STATE only. Neither
+    installer may carry its own copy; both call `state-migrate`."""
+    install = Path("install.sh").read_text()
+    assert "STATEJSON" not in install and "<<STATEJSON" not in install
+    assert "state-migrate" in install
+    skill = Path("skills/setup/SKILL.md").read_text()
+    assert "cat > ~/.valor/state.json" not in skill
+    assert '"coaching_mode"' not in skill and '"briefing_count"' not in skill
+    assert "state-migrate" in skill
 
 
 # --- Integration matrix <-> command declaration contract -----------------
@@ -1172,7 +1181,4 @@ def test_briefing_sync_prep_never_schedules_in_unattended_runs():
 
 
 def test_installer_defaults_auto_sync_prep_off():
-    text = Path("install.sh").read_text()
-    block = text[text.index('"project_focus": {'):]
-    block = block[:block.index("}")]
-    assert '"auto_sync_prep": false' in block
+    assert _fresh_state()["project_focus"]["auto_sync_prep"] is False
