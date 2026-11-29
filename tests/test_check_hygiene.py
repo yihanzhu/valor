@@ -145,3 +145,126 @@ def test_text_mode_requires_input_file():
         env={**os.environ, "HYGIENE_DENYLIST": ""},
     )
     assert r.returncode == 2  # usage error
+
+
+# --- tracked paths are scanned too ---
+def _repo_with_path(tmp_path, name):
+    def git(*a):
+        subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / name).write_text("clean body\n")
+    git("add", "-A")
+
+
+def _run_in(tmp_path, mode):
+    env = {**os.environ, "HYGIENE_DENYLIST": r"\bacmeterm\b"}
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", mode, "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+
+
+def test_banned_word_in_a_tracked_path_is_blocked_in_every_scan_mode(tmp_path):
+    _repo_with_path(tmp_path, ".acmeterm/notes.md")
+    for mode in ("ci", "staged", "tree"):
+        r = _run_in(tmp_path, mode)
+        assert r.returncode == 1, (mode, r.stderr)
+        assert "path:denylist" in r.stderr
+
+
+def test_clean_paths_pass(tmp_path):
+    _repo_with_path(tmp_path, "docs/notes.md")
+    for mode in ("ci", "staged", "tree"):
+        assert _run_in(tmp_path, mode).returncode == 0, mode
+
+
+def test_ci_mode_redacts_the_banned_path(tmp_path):
+    _repo_with_path(tmp_path, "acmeterm.md")
+    r = _run_in(tmp_path, "ci")
+    assert r.returncode == 1
+    assert "acmeterm" not in r.stderr
+    assert "<tracked path>" in r.stderr
+
+
+def test_every_finding_from_a_matching_path_hides_the_path(tmp_path):
+    _repo_with_path(tmp_path, "acmeterm.md")
+    (tmp_path / "acmeterm.md").write_text("mentions acmeterm inside\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    r = _run_in(tmp_path, "ci")
+    assert r.returncode == 1 and "acmeterm" not in r.stderr
+    assert r.stderr.count("<tracked path>") >= 2
+
+
+def test_ignore_marker_in_a_path_does_not_hide_a_path_finding(tmp_path):
+    _repo_with_path(tmp_path, "hygiene:ignore-acmeterm/x.md")
+    assert _run_in(tmp_path, "tree").returncode == 1
+
+
+def test_path_with_spaces_and_non_ascii_is_scanned_exactly(tmp_path):
+    # The only match is in the body, so the scanner must open the exact path.
+    name = "dir one/caf\u00e9 file.md"
+    _repo_with_path(tmp_path, name)
+    (tmp_path / name).write_text("mentions acmeterm inside\n")
+    r = _run_in(tmp_path, "tree")
+    assert r.returncode == 1 and f"{name}:1" in r.stderr
+
+
+def test_staged_redaction_hides_a_matched_path_with_spaces(tmp_path):
+    name = "my acmeterm dir/f.md"
+    _repo_with_path(tmp_path, name)
+    (tmp_path / name).write_text("mentions acmeterm inside\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    env = {**os.environ, "HYGIENE_DENYLIST": r"\bacmeterm\b"}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "staged", "--redact", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 1 and "acmeterm" not in r.stderr
+
+
+def test_staged_diff_failure_is_a_setup_error(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.algorithm",
+           "GIT_CONFIG_VALUE_0": "bogus"}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "staged", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 2 and "OK" not in r.stdout
+
+
+def test_missing_git_is_a_setup_error(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    env = {**os.environ, "PATH": str(tmp_path / "empty")}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "ci", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 2
+
+
+def test_git_failure_is_a_setup_error_not_a_pass(tmp_path):
+    env = {**os.environ, "HYGIENE_DENYLIST": r"\bacmeterm\b", "GIT_DIR": str(tmp_path / "nope")}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "ci", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 2 and "OK" not in r.stdout
+
+
+def test_denylist_exemption_is_the_exact_file_only(tmp_path):
+    _repo_with_path(tmp_path, ".hygiene/denylist.local-acmeterm")
+    assert _run_in(tmp_path, "tree").returncode == 1
+
+
+def test_invalid_denylist_entry_is_not_echoed(tmp_path):
+    env = {**os.environ, "HYGIENE_DENYLIST": "(?P=secretterm)"}
+    _repo_with_path(tmp_path, "a.md")
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "ci", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert "secretterm" not in r.stderr
+    assert "invalid denylist pattern" in r.stderr
