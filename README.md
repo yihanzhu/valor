@@ -313,9 +313,7 @@ Development and test setup:
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r requirements-dev.txt
-python3 -m pytest -q
-python3 -m compileall src tests
-python3 scripts/check_version_sync.py   # version strings (manifests, website) match VERSION
+scripts/verify.sh   # CI test-job checks in CI order + hygiene scan (needs Node.js)
 ```
 
 If you are editing installed artifacts locally, you can verify they still match
