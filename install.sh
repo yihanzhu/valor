@@ -280,7 +280,7 @@ apply_shared_transforms() {
     for pass in 1 2; do
         for entry in "${COMMAND_MAP[@]}"; do
             IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
-            args+=(-e "s#(^|[^A-Za-z0-9_])/${cc_name}([^A-Za-z0-9_/-]|\$)#\\1${skill_name} skill\\2#g")
+            args+=(-e "s#(^|[^A-Za-z0-9_.~])/${cc_name}([^A-Za-z0-9_/-]|\$)#\\1${skill_name} skill\\2#g")
         done
     done
     args+=(-e 's#Bash tool#Shell tool#g')
@@ -399,7 +399,7 @@ check_drift() {
             if [ "$extract_rc" -eq 3 ]; then
                 echo "[DRIFT]   $rule_dest (valor section is not exactly one block)"
                 drift_count=$((drift_count + 1))
-            elif ! diff -q "$RULE_SOURCE" "$tmp_extracted" > /dev/null 2>&1; then
+            elif ! diff -q <(awk 1 "$RULE_SOURCE") "$tmp_extracted" > /dev/null 2>&1; then
                 echo "[DRIFT]   $rule_dest (valor section)"
                 drift_count=$((drift_count + 1))
             else
@@ -421,7 +421,7 @@ check_drift() {
         elif tmp_extracted=$(mktemp); valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; extract_rc=$?; [ "$extract_rc" -ne 1 ]; then
             local tmp_expected
             tmp_expected=$(mktemp)
-            generate_codex_rule_content "$RULE_SOURCE" > "$tmp_expected"
+            generate_codex_rule_content "$RULE_SOURCE" | awk 1 > "$tmp_expected"
             if [ "$extract_rc" -eq 3 ]; then
                 echo "[DRIFT]   $rule_dest (valor section is not exactly one block)"
                 drift_count=$((drift_count + 1))
@@ -754,7 +754,7 @@ VALOR_MARK_E="# --- END VALOR ---"
 #            mode is kept. Nothing is written if validation or writability fails.
 valor_block() {
     local mode="$1" file="$2" content="${3:-}"
-    [ -f "$file" ] || [ "$mode" = install ] || return 0
+    [ -f "$file" ] || [ "$mode" = install ] || [ "$mode" = check ] || return 0
     python3 - "$mode" "$file" "$VALOR_MARK_S" "$VALOR_MARK_E" "$content" <<'PYEOF'
 import os, shutil, sys, tempfile
 mode, path, begin, end, content_path = sys.argv[1:6]
@@ -801,10 +801,18 @@ if mode == "extract":
 if bad:
     stop("%s has a '%s' line with no '%s' line after it." % (path, begin.decode(), end.decode()))
 real = os.path.realpath(path)
-if os.path.exists(real) and not os.access(real, os.W_OK):
-    stop("%s is not writable." % path)
-if not os.access(os.path.dirname(real) or ".", os.W_OK):
-    stop("the folder of %s is not writable." % path)
+if os.path.exists(real):
+    if not os.access(real, os.W_OK):
+        stop("%s is not writable." % path)
+    folder = os.path.dirname(real) or "."
+else:
+    # Not created yet: the nearest existing parent must be writable.
+    folder = os.path.dirname(real)
+    while folder and not os.path.isdir(folder):
+        folder = os.path.dirname(folder)
+    folder = folder or "."
+if not (os.access(folder, os.W_OK) and os.access(folder, os.X_OK)):
+    stop("the folder %s is not writable, so %s cannot be written." % (folder, path))
 if mode == "install":
     with open(content_path, "rb") as f:
         content = f.read()
@@ -819,7 +827,9 @@ if mode == "install":
         if os.path.exists(real):
             shutil.copymode(real, tmp)
         else:
-            os.chmod(tmp, 0o644)
+            um = os.umask(0)
+            os.umask(um)
+            os.chmod(tmp, 0o666 & ~um)  # a new file honours the user's umask
         os.replace(tmp, real)
     except BaseException:
         try:

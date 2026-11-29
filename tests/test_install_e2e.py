@@ -18,11 +18,12 @@ MARK_S = "# --- BEGIN VALOR ---"
 MARK_E = "# --- END VALOR ---"
 
 
-def sh(args, home, script=INSTALL, cwd=None):
+def sh(args, home, script=INSTALL, cwd=None, umask=None):
     env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
-    return subprocess.run(
-        ["bash", str(script), *args], env=env, cwd=cwd, capture_output=True, text=True
-    )
+    cmd = ["bash", str(script), *args]
+    if umask:
+        cmd = ["bash", "-c", f'umask {umask}; exec "$@"', "sh", *cmd]
+    return subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True)
 
 
 def command_map():
@@ -383,18 +384,34 @@ def test_the_rule_file_is_replaced_atomically(home, target, rel):
     assert f.stat().st_ino != before  # a new file was renamed in; no in-place rewrite
 
 
+def _split_block(text):
+    """Cut the block at a line boundary inside its body; the halves joined
+    again give exactly the original body."""
+    head, rest = text.split(MARK_S + "\n", 1)
+    body, tail = rest.split(MARK_E + "\n", 1)
+    lines = body.splitlines(keepends=True)
+    mid = len(lines) // 2
+    assert 0 < mid < len(lines)
+    split = (head + MARK_S + "\n" + "".join(lines[:mid]) + MARK_E + "\n"
+             + "# a personal rule between two halves\n"
+             + MARK_S + "\n" + "".join(lines[mid:]) + MARK_E + "\n" + tail)
+    return split, body
+
+
 @pytest.mark.parametrize("target,rel", RULE_FILES)
-@pytest.mark.parametrize("extra", [
-    "\n# a personal rule between two halves\n",  # a hand edit split the block
-    "",                                           # an extra empty block
-])
-def test_check_requires_exactly_one_block(home, target, rel, extra):
+@pytest.mark.parametrize("shape", ["split", "extra-empty"])
+def test_check_requires_exactly_one_block(home, target, rel, shape):
     assert sh(["--target", target], home).returncode == 0
     f = home / rel
     text = f.read_text()
-    f.write_text(text + (f"{MARK_S}\n{MARK_E}\n" if not extra else text.replace(MARK_E, MARK_E + extra + MARK_S + "\ncontinued\n" + MARK_E, 1)))
+    if shape == "split":
+        broken, body = _split_block(text)
+        assert broken.replace(MARK_E + "\n# a personal rule between two halves\n" + MARK_S + "\n", "") == text
+    else:
+        broken = text + f"{MARK_S}\n{MARK_E}\n"
+    f.write_text(broken)
     r = sh(["--target", target, "--check"], home)
-    assert r.returncode != 0 and "[DRIFT]" in r.stdout
+    assert r.returncode != 0 and "not exactly one block" in r.stdout
     assert sh(["--target", target], home).returncode == 0  # re-install merges them into one
     assert f.read_text().count(MARK_S) == 1
     assert sh(["--target", target, "--check"], home).returncode == 0
@@ -408,7 +425,7 @@ def test_upgrade_with_a_target_flag_but_no_value_errors(upgrade_checkout, home):
 def _expected_wrapper(text, ccs_skills):
     for cc, skill in ccs_skills:
         for _ in range(2):
-            text = re.sub(rf"(^|[^A-Za-z0-9_])/{cc}([^A-Za-z0-9_/-]|$)", rf"\g<1>{skill} skill\g<2>", text, flags=re.M)
+            text = re.sub(rf"(^|[^A-Za-z0-9_.~])/{cc}([^A-Za-z0-9_/-]|$)", rf"\g<1>{skill} skill\g<2>", text, flags=re.M)
     return text.replace("Bash tool", "Shell tool")
 
 
@@ -430,10 +447,54 @@ def test_command_refs_are_rewritten_as_whole_words_only(repo_copy, home):
     rule.write_text(rule.read_text() + (
         "\nTAIL-A /valor-prep /valor-prep\n"          # two refs one character apart
         "TAIL-B /valor-prep-extra and x/valor-prep and /valor-prep/sub\n"  # not whole words
-        "TAIL-C (/valor-setup), /valor-setup.\n"))
+        "TAIL-C (/valor-setup), /valor-setup.\n"
+        "TAIL-D ./valor-prep and ~/valor-prep and ../valor-prep\n"))
     assert sh(["--target", "codex"], home, script=repo_copy / "install.sh").returncode == 0
     out = (home / ".codex" / "AGENTS.md").read_text()
-    line = {k: next(ln for ln in out.splitlines() if ln.startswith(k)) for k in ("TAIL-A", "TAIL-B", "TAIL-C")}
+    line = {k: next(ln for ln in out.splitlines() if ln.startswith(k)) for k in ("TAIL-A", "TAIL-B", "TAIL-C", "TAIL-D")}
+    assert line["TAIL-D"] == "TAIL-D ./valor-prep and ~/valor-prep and ../valor-prep"
     assert line["TAIL-A"] == "TAIL-A valor-prep skill valor-prep skill"
     assert line["TAIL-B"] == "TAIL-B /valor-prep-extra and x/valor-prep and /valor-prep/sub"
     assert line["TAIL-C"] == "TAIL-C (valor-setup skill), valor-setup skill."
+
+
+def test_a_rule_source_without_a_final_newline_does_not_report_drift(repo_copy, home):
+    rule = repo_copy / "rules" / "valor-agent.md"
+    rule.write_bytes(rule.read_bytes().rstrip(b"\n"))
+    for target in TARGETS:
+        assert sh(["--target", target], home, script=repo_copy / "install.sh").returncode == 0
+        r = sh(["--target", target, "--check"], home, script=repo_copy / "install.sh")
+        assert r.returncode == 0, (target, r.stdout)
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+def test_a_content_changing_rewrite_keeps_the_existing_mode(home, target, rel):
+    f = _seed(home, rel, f"mine\n{MARK_S}\nstale\n{MARK_E}\n")
+    f.chmod(0o600)
+    assert sh(["--target", target], home).returncode == 0
+    assert "stale" not in f.read_text()
+    assert (f.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+def test_a_new_rule_file_honours_the_umask(home, target, rel):
+    assert sh(["--target", target], home, umask="077").returncode == 0
+    assert ((home / rel).stat().st_mode & 0o777) == 0o600
+    other = home.parent / "home2"
+    other.mkdir()
+    assert sh(["--target", target], other, umask="022").returncode == 0
+    assert ((other / rel).stat().st_mode & 0o777) == 0o644
+
+
+def test_a_read_only_host_folder_stops_target_all_before_any_write(home):
+    codex = home / ".codex"
+    codex.mkdir()
+    codex.chmod(0o555)
+    try:
+        r = sh([], home)
+    finally:
+        codex.chmod(0o755)
+    if r.returncode == 0:
+        pytest.skip("running as a user that ignores directory permissions")
+    assert "not writable" in r.stderr
+    assert not (home / ".valor").exists() and not (home / ".claude").exists()
