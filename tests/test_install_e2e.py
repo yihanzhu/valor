@@ -279,8 +279,10 @@ def test_a_symlinked_rule_file_stays_a_symlink_and_keeps_its_mode(home, tmp_path
     assert link.is_symlink()
     assert "my-rule" in real.read_text() and MARK_S in real.read_text()
     assert (real.stat().st_mode & 0o777) == 0o644
-    assert sh(["--target", target], home).returncode == 0
-    assert real.read_text().count(MARK_S) == 1
+    assert sh(["--target", target], home).returncode == 0  # rewrites the existing block
+    assert link.is_symlink()
+    assert real.read_text().count(MARK_S) == 1 and "my-rule" in real.read_text()
+    assert (real.stat().st_mode & 0o777) == 0o644
 
 
 def test_target_all_with_a_malformed_file_installs_nothing(home):
@@ -352,3 +354,86 @@ def test_bad_bytes_in_the_registry_do_not_invent_a_host(home):
     (home / ".valor" / "installed_targets").write_bytes(b"co\xffdex\n")
     assert sh(["--target", "cursor"], home).returncode == 0
     assert (home / ".valor" / "installed_targets").read_text().split() == ["cursor"]
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+def test_a_read_only_rule_file_with_a_block_is_refused_and_left_byte_identical(home, tmp_path, target, rel):
+    content = f"ro-rule\n{MARK_S}\nold block\n{MARK_E}\nafter-rule\n"
+    f = _seed(home, rel, content)
+    f.chmod(0o444)
+    r = sh(["--target", target], home)
+    assert r.returncode != 0 and "not writable" in r.stderr
+    assert f.read_text() == content
+    # the same through a symlink to a read-only file
+    f.unlink()
+    real = tmp_path / "ro.md"
+    real.write_text(content)
+    real.chmod(0o444)
+    f.symlink_to(real)
+    r = sh(["--target", target], home)
+    assert r.returncode != 0 and "not writable" in r.stderr
+    assert real.read_text() == content and f.is_symlink()
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+def test_the_rule_file_is_replaced_atomically(home, target, rel):
+    f = _seed(home, rel, f"mine\n{MARK_S}\nold\n{MARK_E}\n")
+    before = f.stat().st_ino
+    assert sh(["--target", target], home).returncode == 0
+    assert f.stat().st_ino != before  # a new file was renamed in; no in-place rewrite
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+@pytest.mark.parametrize("extra", [
+    "\n# a personal rule between two halves\n",  # a hand edit split the block
+    "",                                           # an extra empty block
+])
+def test_check_requires_exactly_one_block(home, target, rel, extra):
+    assert sh(["--target", target], home).returncode == 0
+    f = home / rel
+    text = f.read_text()
+    f.write_text(text + (f"{MARK_S}\n{MARK_E}\n" if not extra else text.replace(MARK_E, MARK_E + extra + MARK_S + "\ncontinued\n" + MARK_E, 1)))
+    r = sh(["--target", target, "--check"], home)
+    assert r.returncode != 0 and "[DRIFT]" in r.stdout
+    assert sh(["--target", target], home).returncode == 0  # re-install merges them into one
+    assert f.read_text().count(MARK_S) == 1
+    assert sh(["--target", target, "--check"], home).returncode == 0
+
+
+def test_upgrade_with_a_target_flag_but_no_value_errors(upgrade_checkout, home):
+    r = sh(["--upgrade", "--target"], home, script=upgrade_checkout / "install.sh")
+    assert r.returncode == 1 and "Missing value for --target" in r.stdout
+
+
+def _expected_wrapper(text, ccs_skills):
+    for cc, skill in ccs_skills:
+        for _ in range(2):
+            text = re.sub(rf"(^|[^A-Za-z0-9_])/{cc}([^A-Za-z0-9_/-]|$)", rf"\g<1>{skill} skill\g<2>", text, flags=re.M)
+    return text.replace("Bash tool", "Shell tool")
+
+
+@pytest.mark.parametrize("target,tdir", [("codex", ".codex"), ("cursor", ".cursor")])
+def test_skill_wrappers_apply_the_command_transform(home, target, tdir):
+    assert sh(["--target", target], home).returncode == 0
+    pairs = [(cc, skill) for _, cc, skill, _ in command_map()]
+    checked = 0
+    for src, cc, skill, _ in command_map():
+        body = (REPO / "commands" / f"{src}.md").read_text()
+        wrapper = (home / tdir / "skills" / skill / "SKILL.md").read_text()
+        assert wrapper.split("\n---\n\n", 1)[1] == _expected_wrapper(body, pairs), skill
+        checked += body != _expected_wrapper(body, pairs)
+    assert checked >= 1  # the transform really changed at least one real command file
+
+
+def test_command_refs_are_rewritten_as_whole_words_only(repo_copy, home):
+    rule = repo_copy / "rules" / "valor-agent.md"
+    rule.write_text(rule.read_text() + (
+        "\nTAIL-A /valor-prep /valor-prep\n"          # two refs one character apart
+        "TAIL-B /valor-prep-extra and x/valor-prep and /valor-prep/sub\n"  # not whole words
+        "TAIL-C (/valor-setup), /valor-setup.\n"))
+    assert sh(["--target", "codex"], home, script=repo_copy / "install.sh").returncode == 0
+    out = (home / ".codex" / "AGENTS.md").read_text()
+    line = {k: next(ln for ln in out.splitlines() if ln.startswith(k)) for k in ("TAIL-A", "TAIL-B", "TAIL-C")}
+    assert line["TAIL-A"] == "TAIL-A valor-prep skill valor-prep skill"
+    assert line["TAIL-B"] == "TAIL-B /valor-prep-extra and x/valor-prep and /valor-prep/sub"
+    assert line["TAIL-C"] == "TAIL-C (valor-setup skill), valor-setup skill."

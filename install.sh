@@ -149,6 +149,10 @@ CHECK_ONLY=false
 
 # Read --target first, so `--upgrade --target X` and `--target X --upgrade` agree.
 prescan=("$@")
+if [ "${#prescan[@]}" -gt 0 ] && [ "${prescan[$((${#prescan[@]} - 1))]}" = "--target" ]; then
+    echo "Missing value for --target (use 'claude-code', 'codex', 'cursor', or 'all')"
+    exit 1
+fi
 for ((i = 0; i + 1 < ${#prescan[@]}; i++)); do
     if [ "${prescan[$i]}" = "--target" ]; then
         case "${prescan[$((i + 1))]}" in
@@ -270,10 +274,14 @@ detect_integrations() {
 # the tail of a longer path or name (left) and not when more name or path
 # follows (right).
 apply_shared_transforms() {
-    local args=(-E) entry cc_name skill_name
-    for entry in "${COMMAND_MAP[@]}"; do
-        IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
-        args+=(-e "s#(^|[^A-Za-z0-9_])/${cc_name}([^A-Za-z0-9_/-]|\$)#\\1${skill_name} skill\\2#g")
+    local args=(-E) entry cc_name skill_name pass
+    # Two passes: the first match also consumes the character after it, so two
+    # references one character apart (`/valor-a /valor-a`) need a second sweep.
+    for pass in 1 2; do
+        for entry in "${COMMAND_MAP[@]}"; do
+            IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
+            args+=(-e "s#(^|[^A-Za-z0-9_])/${cc_name}([^A-Za-z0-9_/-]|\$)#\\1${skill_name} skill\\2#g")
+        done
     done
     args+=(-e 's#Bash tool#Shell tool#g')
     sed "${args[@]}"
@@ -387,8 +395,11 @@ check_drift() {
         if [ ! -f "$rule_dest" ]; then
             echo "[MISSING] $rule_dest"
             drift_count=$((drift_count + 1))
-        elif local tmp_extracted && tmp_extracted=$(mktemp) && valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; then
-            if ! diff -q "$RULE_SOURCE" "$tmp_extracted" > /dev/null 2>&1; then
+        elif tmp_extracted=$(mktemp); valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; extract_rc=$?; [ "$extract_rc" -ne 1 ]; then
+            if [ "$extract_rc" -eq 3 ]; then
+                echo "[DRIFT]   $rule_dest (valor section is not exactly one block)"
+                drift_count=$((drift_count + 1))
+            elif ! diff -q "$RULE_SOURCE" "$tmp_extracted" > /dev/null 2>&1; then
                 echo "[DRIFT]   $rule_dest (valor section)"
                 drift_count=$((drift_count + 1))
             else
@@ -407,11 +418,14 @@ check_drift() {
         if [ ! -f "$rule_dest" ]; then
             echo "[MISSING] $rule_dest"
             drift_count=$((drift_count + 1))
-        elif local tmp_extracted && tmp_extracted=$(mktemp) && valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; then
+        elif tmp_extracted=$(mktemp); valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; extract_rc=$?; [ "$extract_rc" -ne 1 ]; then
             local tmp_expected
             tmp_expected=$(mktemp)
             generate_codex_rule_content "$RULE_SOURCE" > "$tmp_expected"
-            if ! diff -q "$tmp_expected" "$tmp_extracted" > /dev/null 2>&1; then
+            if [ "$extract_rc" -eq 3 ]; then
+                echo "[DRIFT]   $rule_dest (valor section is not exactly one block)"
+                drift_count=$((drift_count + 1))
+            elif ! diff -q "$tmp_expected" "$tmp_extracted" > /dev/null 2>&1; then
                 echo "[DRIFT]   $rule_dest (valor section)"
                 drift_count=$((drift_count + 1))
             else
@@ -730,27 +744,35 @@ PYEOF
 # deleting from BEGIN to the end of the file would destroy the user's own lines.
 VALOR_MARK_S="# --- BEGIN VALOR ---"
 VALOR_MARK_E="# --- END VALOR ---"
-# mode "check" only validates; "extract" prints the first block body; "strip"
-# validates, then replaces the file via a temp file (symlink and mode kept).
+# Modes:
+#   check    validate the markers and that the file can be rewritten
+#   extract  print the body of the Valor block; exit 1 if none or malformed,
+#            exit 3 if there is not exactly ONE block
+#   install  validate, then write (rest of the file with every Valor block
+#            removed) + (new block from the content file) in ONE temp file and
+#            replace the real file. A symlink is followed and stays a link; the
+#            mode is kept. Nothing is written if validation or writability fails.
 valor_block() {
-    local mode="$1" file="$2"
-    [ -f "$file" ] || return 0
-    python3 - "$mode" "$file" "$VALOR_MARK_S" "$VALOR_MARK_E" <<'PYEOF'
-import sys
-mode, path, begin, end = sys.argv[1:5]
+    local mode="$1" file="$2" content="${3:-}"
+    [ -f "$file" ] || [ "$mode" = install ] || return 0
+    python3 - "$mode" "$file" "$VALOR_MARK_S" "$VALOR_MARK_E" "$content" <<'PYEOF'
+import os, shutil, sys, tempfile
+mode, path, begin, end, content_path = sys.argv[1:6]
 begin, end = begin.encode(), end.encode()
-with open(path, "rb") as f:
-    raw = f.read()
+try:
+    with open(path, "rb") as f:
+        raw = f.read()
+except FileNotFoundError:
+    raw = b""
 # Split on LF only, keep line endings; a marker is a line that is EXACTLY the
 # marker (CR allowed): indented or inline text is the user's own content.
 lines = raw.split(b"\n") if raw else []
-tail_nl = raw.endswith(b"\n")
-if tail_nl:
+if raw.endswith(b"\n"):
     lines.pop()
 def kind(line):
     t = line[:-1] if line.endswith(b"\r") else line
     return "B" if t == begin else ("E" if t == end else "")
-out, body, i, bad = [], None, 0, False
+out, bodies, i, bad = [], [], 0, False
 while i < len(lines):
     if kind(lines[i]) == "B":
         j = i + 1
@@ -759,46 +781,54 @@ while i < len(lines):
         if j >= len(lines) or kind(lines[j]) != "E":
             bad = True
             break
-        body = (body or []) + lines[i + 1:j]  # all blocks, so a stale extra one shows as drift
+        bodies.append(lines[i + 1:j])
         if out and out[-1] == b"":
             out.pop()  # the one empty line the installer adds before the block
         i = j + 1
     else:
         out.append(lines[i])
         i += 1
-if bad or (mode == "extract" and body is None):
-    if mode != "extract":
-        sys.stderr.write(
-            "  [STOP] %s has a '%s' line with no '%s' line after it.\n"
-            "         Left the file unchanged. Add the END line (or remove the BEGIN line), then re-run.\n"
-            % (path, begin.decode(), end.decode()))
+def stop(msg):
+    sys.stderr.write("  [STOP] %s\n         Left the file unchanged. Fix it, then re-run.\n" % msg)
     sys.exit(1)
 if mode == "extract":
-    sys.stdout.buffer.write(b"".join(l + b"\n" for l in body))
-elif mode == "strip":
+    if bad or not bodies:
+        sys.exit(1)
+    if len(bodies) != 1:
+        sys.exit(3)
+    sys.stdout.buffer.write(b"".join(l + b"\n" for l in bodies[0]))
+    sys.exit(0)
+if bad:
+    stop("%s has a '%s' line with no '%s' line after it." % (path, begin.decode(), end.decode()))
+real = os.path.realpath(path)
+if os.path.exists(real) and not os.access(real, os.W_OK):
+    stop("%s is not writable." % path)
+if not os.access(os.path.dirname(real) or ".", os.W_OK):
+    stop("the folder of %s is not writable." % path)
+if mode == "install":
+    with open(content_path, "rb") as f:
+        content = f.read()
+    if content and not content.endswith(b"\n"):
+        content += b"\n"
     data = b"\n".join(out) + (b"\n" if out else b"")
-    if data != raw:
-        # Write a sibling temp file, then replace the REAL file (a symlink is
-        # followed, so it stays a link) with the original mode. A failed write
-        # leaves the original untouched.
-        import os, shutil, tempfile
-        real = os.path.realpath(path)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real))
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
+    data += b"\n" + begin + b"\n" + content + end + b"\n"
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if os.path.exists(real):
             shutil.copymode(real, tmp)
-            os.replace(tmp, real)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 PYEOF
 }
-
-strip_valor_block() { valor_block strip "$1"; }
 
 # Validate both user rule files BEFORE any install step writes anything, so a
 # malformed file cannot leave a half-finished install.
@@ -824,9 +854,7 @@ install_target_compact() {
             local ccmds="$cdir/commands"
             mkdir -p "$cdir" "$ccmds"
 
-            local marker_s="$VALOR_MARK_S" marker_e="$VALOR_MARK_E"
-            strip_valor_block "$cdir/CLAUDE.md" || exit 1
-            { echo ""; echo "$marker_s"; cat "$RULE_SOURCE"; echo "$marker_e"; } >> "$cdir/CLAUDE.md"
+            valor_block install "$cdir/CLAUDE.md" "$RULE_SOURCE" || exit 1
 
             for entry in "${COMMAND_MAP[@]}"; do
                 IFS=':' read -r src_name cc_name skill_name description <<< "$entry"
@@ -844,9 +872,11 @@ install_target_compact() {
             local cskills="$cdir/skills"
             mkdir -p "$cdir"
 
-            local marker_s="$VALOR_MARK_S" marker_e="$VALOR_MARK_E"
-            strip_valor_block "$cdir/AGENTS.md" || exit 1
-            { echo ""; echo "$marker_s"; generate_codex_rule_content "$RULE_SOURCE"; echo "$marker_e"; } >> "$cdir/AGENTS.md"
+            local rule_tmp
+            rule_tmp=$(mktemp)
+            generate_codex_rule_content "$RULE_SOURCE" > "$rule_tmp"
+            valor_block install "$cdir/AGENTS.md" "$rule_tmp" || { rm -f "$rule_tmp"; exit 1; }
+            rm -f "$rule_tmp"
 
             for entry in "${COMMAND_MAP[@]}"; do
                 IFS=':' read -r src_name cc_name skill_name description <<< "$entry"
