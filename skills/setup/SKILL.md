@@ -44,7 +44,9 @@ cp "$PLUGIN_DIR/src/evidence_cli.py" ~/.valor/evidence_cli.py
 ```
 
 If that fails, tell the user to run `install.sh` from the Valor repo
-instead.
+instead. Run this copy again after every plugin update: the commands and the
+CLI ship together, and a command that calls a newer CLI subcommand (for example
+`routine-done`) fails against an older `~/.valor/evidence_cli.py`.
 
 ### 4. Seed `state.json`
 

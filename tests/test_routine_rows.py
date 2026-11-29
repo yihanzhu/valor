@@ -90,7 +90,7 @@ def _doc_text():
 def test_every_documented_activity_literal_is_ambient():
     """`--activity <literal>` in the shipped docs must be an ambient type. A routine
     run is written with `routine-done`, so no routine string may appear here."""
-    literals = set(re.findall(r"--activity +([a-z][a-z_]+)", _doc_text()))
+    literals = set(re.findall(r"--activity(?: +|=)[\"']?([A-Za-z][A-Za-z0-9_-]*)[\"']?", _doc_text()))
     assert literals, "found no --activity examples; the pattern drifted"
     unknown = literals - set(cli.AMBIENT_ACTIVITIES)
     assert unknown == set(), f"unknown --activity values in the docs: {sorted(unknown)}"
@@ -108,3 +108,12 @@ def test_every_documented_routine_slot_is_real_and_every_slot_is_used():
     used = set(re.findall(r"routine-done(?: --slot +| .*?--slot +)([a-z]+)", text))
     assert used and used <= set(cli.ROUTINE_ACTIVITIES)
     assert set(cli.ROUTINE_ACTIVITIES) <= used, "a routine slot no command writes"
+
+
+@pytest.mark.parametrize("command,slot", [
+    ("briefing", "briefing"), ("wrapup", "wrapup"), ("weekly", "weekly"),
+    ("prep", "prep"), ("reflection", "reflection"),
+])
+def test_each_command_records_its_own_slot(command, slot):
+    text = (REPO / "commands" / f"{command}.md").read_text()
+    assert re.findall(r"routine-done --slot +([a-z]+)", text) == [slot]
