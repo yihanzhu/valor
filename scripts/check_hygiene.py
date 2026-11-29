@@ -26,7 +26,7 @@ example/fixture content).
 Usage:
     check_hygiene.py --mode staged                  # added lines in the index (pre-commit)
     check_hygiene.py --mode msg --commit-msg-file F  # a commit message (commit-msg)
-    check_hygiene.py --mode ci                       # all tracked files; redacted output
+    check_hygiene.py --mode ci                       # all tracked files and paths; redacted output
     check_hygiene.py --mode tree                     # all tracked files; full output (local)
 
 Exit code 0 = clean, 1 = matches found, 2 = usage/setup error.
@@ -140,6 +140,15 @@ def iter_tracked_files():
             yield path, i, text
 
 
+def iter_tracked_paths():
+    """Yield (path, 0, path) for every tracked path (the index, so staged adds
+    count). A banned word in a file *name* is as public as one in a file body."""
+    for path in run(["git", "ls-files"]).splitlines():
+        if any(path.startswith(pre) or path == pre for pre in SKIP_PREFIXES):
+            continue
+        yield path, 0, path
+
+
 def redact(text: str) -> str:
     if len(text) <= 2:
         return "*" * len(text)
@@ -184,10 +193,16 @@ def main() -> int:
         for path, ln, text in iter_staged_added():
             for label, hit in scan_line(text, exact):
                 findings.append((path, ln, label, hit))
+        for path, ln, text in iter_tracked_paths():
+            for label, hit in scan_line(text, exact):
+                findings.append((path, ln, "path:" + label, hit))
     else:  # ci / tree
         for path, ln, text in iter_tracked_files():
             for label, hit in scan_line(text, exact):
                 findings.append((path, ln, label, hit))
+        for path, ln, text in iter_tracked_paths():
+            for label, hit in scan_line(text, exact):
+                findings.append((path, ln, "path:" + label, hit))
 
     if not findings:
         if not exact and redact_out:
@@ -199,6 +214,8 @@ def main() -> int:
     print(f"\nhygiene: BLOCKED — {len(findings)} potential company-info leak(s):\n", file=sys.stderr)
     for source, ln, label, hit in findings:
         shown = redact(hit) if redact_out else hit
+        if redact_out and label.startswith("path:"):
+            source = "<tracked path>"  # the path itself contains the matched text
         print(f"  {source}:{ln}  [{label}]  {shown}", file=sys.stderr)
     print(
         "\nThese must not reach the public repo. Fix the content, or if it is a "
