@@ -1,12 +1,13 @@
 name: hygiene-pr
 
-# PR titles and descriptions live on GitHub, not in git, so the file/commit
-# scans in tests.yml can't see them — and that is one way a past leak escaped.
-# This workflow scans them. It runs ONLY on pull_request, so it produces exactly
-# one definitive (never "skipped") check per PR — safe to mark required in
-# branch protection.
+# PR titles and descriptions live on GitHub, not in git, so the file scan in
+# tests.yml (the `hygiene` job) can't see them — and that is one way a past leak
+# escaped. This workflow scans them, and scans again when they are edited. It
+# runs ONLY on pull_request, so it produces exactly one definitive (never
+# "skipped") check per PR — safe to mark required in branch protection.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
