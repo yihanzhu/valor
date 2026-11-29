@@ -303,8 +303,10 @@ def test_installed_targets_registry_survives_odd_content(home):
 
 
 def test_upgrade_never_prints_an_unknown_target(upgrade_checkout, home):
-    r = sh(["--upgrade", "--target", "oops"], home, script=upgrade_checkout / "install.sh")
-    assert "--target oops" not in r.stdout
+    for args in (["--upgrade", "--target", "oops"], ["--target", "oops", "--upgrade"]):
+        r = sh(args, home, script=upgrade_checkout / "install.sh")
+        assert r.returncode == 1 and "Unknown target: oops" in r.stdout
+        assert "Update:" not in r.stdout
 
 
 def test_update_command_survives_a_shell_roundtrip_with_dollar_signs(upgrade_checkout, home, tmp_path):
@@ -316,3 +318,37 @@ def test_update_command_survives_a_shell_roundtrip_with_dollar_signs(upgrade_che
     echoed = subprocess.run(["bash", "-c", "set -- " + cmd.replace("bash ", "", 1) + '; printf %s "$1"'],
                             capture_output=True, text=True, env={"HOME": "/nonexistent", "PATH": "/usr/bin:/bin"})
     assert echoed.stdout == str(odd / "install.sh")
+
+
+def test_a_stale_second_block_is_reported_as_drift(home):
+    assert sh(["--target", "codex"], home).returncode == 0
+    f = home / ".codex" / "AGENTS.md"
+    f.write_text(f.read_text() + f"\n{MARK_S}\nstale extra block\n{MARK_E}\n")
+    r = sh(["--target", "codex", "--check"], home)
+    assert r.returncode != 0 and "[DRIFT]" in r.stdout
+
+
+def test_a_failed_rewrite_leaves_the_rule_file_intact(home):
+    f = _seed(home, ".codex/AGENTS.md", f"mine\n{MARK_S}\nbody\n{MARK_E}\n")
+    f.chmod(0o444)
+    f.parent.chmod(0o555)  # no temp file can be created next to it
+    try:
+        r = sh(["--target", "codex"], home)
+    finally:
+        f.parent.chmod(0o755)
+    if r.returncode == 0:
+        pytest.skip("running as a user that ignores directory permissions")
+    assert f.read_text() == f"mine\n{MARK_S}\nbody\n{MARK_E}\n"
+
+
+def test_an_empty_rule_file_gets_one_separator_at_most(home):
+    f = _seed(home, ".claude/CLAUDE.md", b"")
+    assert sh(["--target", "claude-code"], home).returncode == 0
+    assert f.read_bytes().startswith(b"\n" + MARK_S.encode()) and not f.read_bytes().startswith(b"\n\n")
+
+
+def test_bad_bytes_in_the_registry_do_not_invent_a_host(home):
+    (home / ".valor").mkdir()
+    (home / ".valor" / "installed_targets").write_bytes(b"co\xffdex\n")
+    assert sh(["--target", "cursor"], home).returncode == 0
+    assert (home / ".valor" / "installed_targets").read_text().split() == ["cursor"]

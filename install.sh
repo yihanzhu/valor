@@ -153,6 +153,10 @@ for ((i = 0; i + 1 < ${#prescan[@]}; i++)); do
     if [ "${prescan[$i]}" = "--target" ]; then
         case "${prescan[$((i + 1))]}" in
             claude-code|codex|cursor|all) TARGET="${prescan[$((i + 1))]}"; TARGET_SET=true ;;
+            *)
+                echo "Unknown target: ${prescan[$((i + 1))]} (use 'claude-code', 'codex', 'cursor', or 'all')"
+                exit 1
+                ;;
         esac
     fi
 done
@@ -706,7 +710,7 @@ path, new = sys.argv[1:3]
 valid = {"claude-code", "codex", "cursor"}
 have = set()
 try:
-    have = {l.strip() for l in open(path, encoding="utf-8", errors="ignore")} & valid
+    have = {l.strip() for l in open(path, encoding="utf-8", errors="replace")} & valid
 except FileNotFoundError:
     pass
 except OSError as exc:  # unreadable: do not overwrite what we cannot read
@@ -727,7 +731,7 @@ PYEOF
 VALOR_MARK_S="# --- BEGIN VALOR ---"
 VALOR_MARK_E="# --- END VALOR ---"
 # mode "check" only validates; "extract" prints the first block body; "strip"
-# validates, then rewrites the file in place.
+# validates, then replaces the file via a temp file (symlink and mode kept).
 valor_block() {
     local mode="$1" file="$2"
     [ -f "$file" ] || return 0
@@ -739,14 +743,14 @@ with open(path, "rb") as f:
     raw = f.read()
 # Split on LF only, keep line endings; a marker is a line that is EXACTLY the
 # marker (CR allowed): indented or inline text is the user's own content.
-lines = raw.split(b"\n")
+lines = raw.split(b"\n") if raw else []
 tail_nl = raw.endswith(b"\n")
 if tail_nl:
     lines.pop()
 def kind(line):
     t = line[:-1] if line.endswith(b"\r") else line
     return "B" if t == begin else ("E" if t == end else "")
-out, body, i, bad, first = [], None, 0, False, True
+out, body, i, bad = [], None, 0, False
 while i < len(lines):
     if kind(lines[i]) == "B":
         j = i + 1
@@ -755,9 +759,7 @@ while i < len(lines):
         if j >= len(lines) or kind(lines[j]) != "E":
             bad = True
             break
-        if first:
-            body = lines[i + 1:j]
-            first = False
+        body = (body or []) + lines[i + 1:j]  # all blocks, so a stale extra one shows as drift
         if out and out[-1] == b"":
             out.pop()  # the one empty line the installer adds before the block
         i = j + 1
@@ -776,10 +778,23 @@ if mode == "extract":
 elif mode == "strip":
     data = b"\n".join(out) + (b"\n" if out else b"")
     if data != raw:
-        with open(path, "r+b") as f:  # in place: keeps a symlink and the file mode
-            f.seek(0)
-            f.write(data)
-            f.truncate()
+        # Write a sibling temp file, then replace the REAL file (a symlink is
+        # followed, so it stays a link) with the original mode. A failed write
+        # leaves the original untouched.
+        import os, shutil, tempfile
+        real = os.path.realpath(path)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            shutil.copymode(real, tmp)
+            os.replace(tmp, real)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 PYEOF
 }
 
