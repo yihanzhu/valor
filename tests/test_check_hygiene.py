@@ -145,3 +145,44 @@ def test_text_mode_requires_input_file():
         env={**os.environ, "HYGIENE_DENYLIST": ""},
     )
     assert r.returncode == 2  # usage error
+
+
+# --- tracked paths are scanned too ---
+def _repo_with_path(tmp_path, name):
+    def git(*a):
+        subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / name).write_text("clean body\n")
+    git("add", "-A")
+
+
+def _run_in(tmp_path, mode):
+    env = {**os.environ, "HYGIENE_DENYLIST": r"\bacmeterm\b"}
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", mode, "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+
+
+def test_banned_word_in_a_tracked_path_is_blocked_in_every_scan_mode(tmp_path):
+    _repo_with_path(tmp_path, ".acmeterm/notes.md")
+    for mode in ("ci", "staged", "tree"):
+        r = _run_in(tmp_path, mode)
+        assert r.returncode == 1, (mode, r.stderr)
+        assert "path:denylist" in r.stderr
+
+
+def test_clean_paths_pass(tmp_path):
+    _repo_with_path(tmp_path, "docs/notes.md")
+    for mode in ("ci", "staged", "tree"):
+        assert _run_in(tmp_path, mode).returncode == 0, mode
+
+
+def test_ci_mode_redacts_the_banned_path(tmp_path):
+    _repo_with_path(tmp_path, "acmeterm.md")
+    r = _run_in(tmp_path, "ci")
+    assert r.returncode == 1
+    assert "acmeterm" not in r.stderr
+    assert "<tracked path>" in r.stderr
