@@ -54,7 +54,10 @@ def test_install_check_reinstall_and_cli_work_per_target(home, target):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "Drift detected" not in r.stdout
     assert sh(["--target", target, "--check"], home).returncode == 0
+    rule = {"claude-code": ".claude/CLAUDE.md", "codex": ".codex/AGENTS.md", "cursor": ".cursor/rules/valor-agent.mdc"}[target]
+    before = (home / rule).read_bytes()
     assert sh(["--target", target], home).returncode == 0  # re-install is idempotent
+    assert (home / rule).read_bytes() == before
     assert sh(["--target", target, "--check"], home).returncode == 0
     cli = subprocess.run(
         ["python3", str(home / ".valor" / "evidence_cli.py"), "--help"],
@@ -131,6 +134,7 @@ def test_customised_framework_is_not_reported_as_drift(home):
     assert r.returncode == 0, r.stdout
     assert "[DRIFT]" not in r.stdout
     again = sh(["--target", "codex"], home)
+    assert again.returncode == 0
     assert "Drift detected" not in again.stdout
     assert "My own competency notes." in fw.read_text()
     fw.unlink()
@@ -160,17 +164,21 @@ def upgrade_checkout(tmp_path):
 
 
 @pytest.mark.parametrize("flags,expected", [
-    (["--target", "codex"], 'install.sh" --target codex'),
-    ([], 'install.sh"'),
+    (["--target", "codex"], "install.sh --target codex"),
+    (["--upgrade-first", "--target", "codex"], "install.sh --target codex"),
+    ([], "install.sh"),
 ])
 def test_upgrade_notice_keeps_the_chosen_target(upgrade_checkout, home, flags, expected):
-    r = sh([*flags, "--upgrade"], home, script=upgrade_checkout / "install.sh")
+    flags = [f for f in flags if f != "--upgrade-first"] if "--upgrade-first" not in flags else flags
+    args = ["--upgrade", *flags[1:]] if flags[:1] == ["--upgrade-first"] else [*flags, "--upgrade"]
+    r = sh(args, home, script=upgrade_checkout / "install.sh")
     assert r.returncode == 0, r.stderr
     assert "v99.0.0" in r.stdout
     update_line = next(ln for ln in r.stdout.splitlines() if ln.strip().startswith("Update:"))
     assert expected in update_line
     if flags:
         assert update_line.count("--target") == 1
+        assert "install.sh install.sh" not in update_line
     else:
         assert "--target" not in update_line
 
@@ -188,3 +196,75 @@ def test_upgrade_notice_for_two_recorded_hosts_runs_each(upgrade_checkout, home)
     line = next(ln for ln in sh(["--upgrade"], home, script=upgrade_checkout / "install.sh").stdout.splitlines()
                 if ln.strip().startswith("Update:"))
     assert "--target claude-code" in line and "--target codex" in line and "cursor" not in line
+
+
+# --- D15 edge cases found in review -------------------------------------------
+RULE_FILES = [("claude-code", ".claude/CLAUDE.md"), ("codex", ".codex/AGENTS.md")]
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+@pytest.mark.parametrize("content", [
+    f"user rule\n{MARK_S}\nuser later\n{MARK_S}\ngenerated\n{MARK_E}\n",  # BEGIN, BEGIN, END
+    f"{MARK_S}\nold\n{MARK_E}\nmine\n{MARK_S}\ntheirs, no end\n",         # good block, then a lone BEGIN
+    f"Example: {MARK_S} user rule {MARK_E}\nkeep me\n",                     # markers inside prose
+])
+def test_malformed_or_inline_markers_never_lose_user_lines(home, target, rel, content):
+    f = home / rel
+    f.parent.mkdir(parents=True)
+    f.write_bytes(content.encode())
+    r = sh(["--target", target], home)
+    text = f.read_text()
+    if r.returncode != 0:
+        assert text == content
+    else:
+        # Inline markers are not markers: the user's prose must survive.
+        assert "keep me" in text or "user rule" in text or "mine" in text
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+def test_two_complete_blocks_are_both_replaced(home, target, rel):
+    f = home / rel
+    f.parent.mkdir(parents=True)
+    f.write_text(f"a\n{MARK_S}\nold1\n{MARK_E}\nb\n{MARK_S}\nold2\n{MARK_E}\nc\n")
+    assert sh(["--target", target], home).returncode == 0
+    t = f.read_text()
+    assert "old1" not in t and "old2" not in t and t.count(MARK_S) == 1
+    assert all(x in t for x in "abc")
+
+
+def test_crlf_and_no_trailing_newline_survive(home):
+    f = home / ".codex" / "AGENTS.md"
+    f.parent.mkdir(parents=True)
+    f.write_bytes(f"mine\r\n{MARK_S}\r\nstale-body\r\n{MARK_E}\r\nlast line no newline".encode())
+    assert sh(["--target", "codex"], home).returncode == 0
+    t = f.read_bytes().decode()
+    assert "mine\r\n" in t and "last line no newline" in t and "stale-body" not in t
+
+
+def test_target_all_with_a_malformed_file_installs_nothing(home):
+    f = home / ".codex" / "AGENTS.md"
+    f.parent.mkdir(parents=True)
+    original = f"mine\n{MARK_S}\nno end\n"
+    f.write_text(original)
+    r = sh([], home)
+    assert r.returncode != 0
+    assert f.read_text() == original
+    assert not (home / ".valor").exists() and not (home / ".claude").exists()
+
+
+def test_installed_targets_registry_survives_a_missing_final_newline(home):
+    (home / ".valor").mkdir()
+    (home / ".valor" / "installed_targets").write_text("codex")
+    assert sh(["--target", "cursor"], home).returncode == 0
+    assert (home / ".valor" / "installed_targets").read_text().split() == ["codex", "cursor"]
+
+
+def test_update_command_survives_a_shell_roundtrip_with_dollar_signs(upgrade_checkout, home, tmp_path):
+    odd = tmp_path / "odd $HOME dir"
+    shutil.copytree(upgrade_checkout, odd)
+    r = sh(["--upgrade"], home, script=odd / "install.sh")
+    line = next(ln for ln in r.stdout.splitlines() if ln.strip().startswith("Update:"))
+    cmd = line.split("Update:", 1)[1].strip().split("&& ")[-1]
+    echoed = subprocess.run(["bash", "-c", "set -- " + cmd.replace("bash ", "", 1) + '; printf %s "$1"'],
+                            capture_output=True, text=True, env={"HOME": "/nonexistent", "PATH": "/usr/bin:/bin"})
+    assert echoed.stdout == str(odd / "install.sh")

@@ -80,12 +80,12 @@ update_install_command() {
     fi
     for t in $targets; do n=$((n + 1)); done
     if [ "$n" -eq 0 ] || [ "$n" -ge 3 ]; then
-        echo "bash \"$repo_dir/install.sh\""
+        printf 'bash %q\n' "$repo_dir/install.sh"
         return 0
     fi
     for t in $targets; do
         [ -n "$cmd" ] && cmd+=" && "
-        cmd+="bash \"$repo_dir/install.sh\" --target $t"
+        cmd+="bash $(printf '%q' "$repo_dir/install.sh") --target $t"
     done
     echo "$cmd"
 }
@@ -93,7 +93,7 @@ update_install_command() {
 print_update_instructions() {
     local repo_dir="$1" tag="$2" installed="$3"
     echo "A new Valor release is available: $tag (installed: $installed)."
-    echo "  Update:  git -C \"$repo_dir\" fetch --tags && git -C \"$repo_dir\" checkout $tag && $(update_install_command "$repo_dir")"
+    echo "  Update:  git -C $(printf '%q' "$repo_dir") fetch --tags && git -C $(printf '%q' "$repo_dir") checkout $tag && $(update_install_command "$repo_dir")"
     echo "  Pin:     after checkout, set \"update_check_interval_hours\": 0 in ~/.valor/state.json"
 }
 
@@ -146,6 +146,15 @@ VALOR_VERSION="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "unknown")"
 TARGET="all"
 TARGET_SET=false   # true when --target was given on the command line
 CHECK_ONLY=false
+
+# Read --target first, so `--upgrade --target X` and `--target X --upgrade` agree.
+prescan=("$@")
+for ((i = 0; i + 1 < ${#prescan[@]}; i++)); do
+    if [ "${prescan[$i]}" = "--target" ]; then
+        TARGET="${prescan[$((i + 1))]}"
+        TARGET_SET=true
+    fi
+done
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -251,27 +260,32 @@ detect_integrations() {
 }
 
 # --- Transforms for non-Claude-Code targets (stdin -> stdout) ---
-# Both are built from COMMAND_MAP, so a new command needs no edit here.
-# `/valor-x` is rewritten only when it is NOT followed by a path character, so
-# the skill paths written by apply_rule_transforms are never rewritten again.
+# All are built from COMMAND_MAP, so a new command needs no edit here.
+# A slash command `/valor-x` is rewritten only as a whole word: not when it is
+# the tail of a longer path or name (left) and not when more name or path
+# follows (right).
 apply_shared_transforms() {
     local args=(-E) entry cc_name skill_name
     for entry in "${COMMAND_MAP[@]}"; do
         IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
-        args+=(-e "s#/${cc_name}([^A-Za-z0-9_/-]|\$)#${skill_name} skill\\1#g")
+        args+=(-e "s#(^|[^A-Za-z0-9_])/${cc_name}([^A-Za-z0-9_/-]|\$)#\\1${skill_name} skill\\2#g")
     done
     args+=(-e 's#Bash tool#Shell tool#g')
     sed "${args[@]}"
 }
 
-# --- Backtick command references -> skill paths for a target dir (stdin -> stdout) ---
+# Backtick command references in the agent rule -> skill paths for a target dir.
+# Stage 1 swaps each `/valor-x` command for a placeholder, stage 2 runs the shared
+# transforms (the placeholder holds no slash command, so nothing is rewritten
+# twice), stage 3 expands the placeholder to the real skill path.
 apply_rule_transforms() {
     local target_dir="$1" args=(-E) entry cc_name skill_name
     for entry in "${COMMAND_MAP[@]}"; do
         IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
-        args+=(-e "s#\`/${cc_name}\` command#\`~/${target_dir}/skills/${skill_name}/SKILL.md\`#g")
+        args+=(-e "s#\`/${cc_name}\` command#@@VALOR_SKILL=${skill_name}@@#g")
     done
-    sed "${args[@]}"
+    sed "${args[@]}" | apply_shared_transforms \
+        | sed -E "s#@@VALOR_SKILL=([a-z0-9-]+)@@#\`~/${target_dir}/skills/\\1/SKILL.md\`#g"
 }
 
 # --- Generate Cursor .mdc from the universal agent rule ---
@@ -284,14 +298,14 @@ generate_cursor_rule() {
         echo 'alwaysApply: true'
         echo '---'
         echo ""
-        apply_rule_transforms ".cursor" < "$src" | apply_shared_transforms
+        apply_rule_transforms ".cursor" < "$src"
     } > "$dst"
 }
 
 # --- Generate Codex AGENTS.md content from the universal agent rule (stdout) ---
 generate_codex_rule_content() {
     local src="$1"
-    apply_rule_transforms ".codex" < "$src" | apply_shared_transforms
+    apply_rule_transforms ".codex" < "$src"
 }
 
 # --- Generate SKILL.md from a command file (shared by Cursor and Codex) ---
@@ -695,31 +709,85 @@ prune_orphans() {
 # Remember which hosts Valor is installed in, so the printed update command can
 # keep them (see update_install_command).
 record_installed_target() {
-    local t="$1" f="$VALOR_HOME/installed_targets"
+    local t="$1"
     mkdir -p "$VALOR_HOME"
-    { [ -f "$f" ] && cat "$f"; echo "$t"; } 2>/dev/null | grep -E '^(claude-code|codex|cursor)$' | sort -u > "$f.tmp" || true
-    mv "$f.tmp" "$f"
+    python3 - "$VALOR_HOME/installed_targets" "$t" <<'PYEOF'
+import os, sys, tempfile
+path, new = sys.argv[1:3]
+valid = {"claude-code", "codex", "cursor"}
+have = set()
+try:
+    have = {l.strip() for l in open(path)} & valid
+except OSError:
+    pass
+have.add(new)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w") as f:
+    f.write("".join(x + "\n" for x in sorted(have)))
+os.replace(tmp, path)
+PYEOF
 }
 
-# Remove the Valor block (BEGIN..END marker lines) from $1 before it is rewritten.
-# Both markers must be present, BEGIN first. If BEGIN has no END after it, the
-# file is left UNCHANGED and this fails: deleting from BEGIN to end of file would
-# destroy the user's own lines.
+# Remove the Valor block(s) from $1 before it is rewritten. Markers must be whole
+# lines. Every BEGIN must be followed by an END before the next BEGIN. If any is
+# not, nothing is touched, the file stays exactly as it was and this fails:
+# deleting from BEGIN to the end of the file would destroy the user's own lines.
 VALOR_MARK_S="# --- BEGIN VALOR ---"
 VALOR_MARK_E="# --- END VALOR ---"
-strip_valor_block() {
-    local file="$1" s e tmp
+# mode "check" only validates; mode "strip" validates, then rewrites atomically.
+valor_block() {
+    local mode="$1" file="$2"
     [ -f "$file" ] || return 0
-    while grep -qF -- "$VALOR_MARK_S" "$file"; do
-        s=$(grep -nF -- "$VALOR_MARK_S" "$file" | head -1 | cut -d: -f1)
-        e=$(awk -v s="$s" -v m="$VALOR_MARK_E" 'NR>s && index($0,m){print NR; exit}' "$file")
-        if [ -z "$e" ]; then
-            echo "  [STOP] $file has a '$VALOR_MARK_S' line but no '$VALOR_MARK_E' after it." >&2
-            echo "         Left the file unchanged. Add the END line (or remove the BEGIN line), then re-run." >&2
-            return 1
-        fi
-        tmp=$(mktemp)
-        sed "${s},${e}d" "$file" > "$tmp" && mv "$tmp" "$file"
+    python3 - "$mode" "$file" "$VALOR_MARK_S" "$VALOR_MARK_E" <<'PYEOF'
+import os, sys, tempfile
+mode, path, begin, end = sys.argv[1:5]
+with open(path, "rb") as f:
+    raw = f.read()
+lines = raw.decode("utf-8", errors="surrogateescape").splitlines(keepends=True)
+def kind(line):
+    t = line.strip()
+    return "B" if t == begin else ("E" if t == end else "")
+out, i, bad = [], 0, False
+while i < len(lines):
+    if kind(lines[i]) == "B":
+        j = i + 1
+        while j < len(lines) and not kind(lines[j]):
+            j += 1
+        if j >= len(lines) or kind(lines[j]) != "E":
+            bad = True
+            break
+        if out and out[-1].strip() == "":
+            out.pop()  # the blank line the installer added before the block
+        i = j + 1
+    else:
+        out.append(lines[i])
+        i += 1
+if bad:
+    sys.stderr.write(
+        "  [STOP] %s has a '%s' line with no '%s' line after it.\n"
+        "         Left the file unchanged. Add the END line (or remove the BEGIN line), then re-run.\n"
+        % (path, begin, end))
+    sys.exit(1)
+if mode == "strip":
+    data = "".join(out).encode("utf-8", errors="surrogateescape")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+PYEOF
+}
+
+strip_valor_block() { valor_block strip "$1"; }
+
+# Validate both user rule files BEFORE any install step writes anything, so a
+# malformed file cannot leave a half-finished install.
+preflight_rule_files() {
+    local t
+    for t in "$@"; do
+        case "$t" in
+            claude-code) valor_block check "$HOME/.claude/CLAUDE.md" || return 1 ;;
+            codex) valor_block check "$HOME/.codex/AGENTS.md" || return 1 ;;
+        esac
     done
 }
 
@@ -861,6 +929,7 @@ if [ "$TARGET" = "all" ]; then
     echo ""
     echo "=== Valor Installer ==="
     echo ""
+    preflight_rule_files claude-code codex || exit 1
     install_shared
     echo ""
     for t in claude-code codex cursor; do
@@ -892,6 +961,7 @@ fi
 
 echo "=== Valor Installer ($TARGET) ==="
 echo ""
+preflight_rule_files "$TARGET" || exit 1
 install_shared
 echo ""
 install_target_compact "$TARGET"
