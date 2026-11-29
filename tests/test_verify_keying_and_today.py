@@ -314,3 +314,19 @@ def test_reconcile_keeps_the_raw_state_it_just_read(verify_db, monkeypatch):
     gh_returns(monkeypatch, verify, "OPEN", calls)
     r = verify.check_artifact("github_pr", "ExampleOrg/repo#5", now=T0 + timedelta(hours=2), expect_state="open")
     assert r["verdict"] == "resolved" and calls == []
+
+
+def test_gh_failing_on_a_stale_drop_keeps_the_drop(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "CLOSED")
+    verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0)
+    monkeypatch.setattr(verify, "_run_gh", lambda args: None)  # lookup fails
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0 + timedelta(days=30),
+                              expect_state="open")
+    assert r["action"] == "perform_lookup" and r["verdict"] == "dropped"
+    assert verify.get_claim("github_pr", "ExampleOrg/repo#9")["last_verdict"] == "dropped"
+
+
+def test_a_bare_number_lookup_has_no_hash_sign_to_be_read_as_a_comment(verify_db):
+    verify, _, _ = verify_db
+    assert verify.lookup_directive("github_pr", "#7")["query"] == "gh pr view 7 --json state,mergedAt,closedAt"

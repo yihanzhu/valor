@@ -308,7 +308,11 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
             meta = _row_metadata(dst)
             meta.update(_row_metadata(src))
             # The raw PR state belongs with the verdict it produced (the newer row's).
-            meta["pr_state"] = _row_metadata(newer).get("pr_state")
+            newer_meta = _row_metadata(newer)
+            meta["pr_state"] = newer_meta.get("pr_state")
+            for k in ("dropped_by", "dropped_reason"):  # who dropped it goes with the verdict
+                if k in newer_meta:
+                    meta[k] = newer_meta[k]
             conn.execute(
                 """
                 UPDATE claim_verifications SET
@@ -582,7 +586,7 @@ def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = N
         want = (expect_state or "").strip().lower()
         return {
             "method": "gh",
-            "query": f"gh pr view {identifier} --json state,mergedAt,closedAt",
+            "query": f"gh pr view {identifier.lstrip('#')} --json state,mergedAt,closedAt",
             "tool_hint": "gh CLI (verify.py checks this automatically when gh is present)",
             "resolved_if": "the PR is merged (closed unmerged -> dropped)",
             **({"asked": f"is the PR {want.upper()}? Answer that from its state, but "
@@ -871,6 +875,21 @@ def check_artifact(
         # verdict plus the raw PR state, then answer this request from that state.
         gh_result = check_github_pr(canonical_identifier(claim_type, identifier))
         verdict = gh_result["verdict"]
+        if verdict == "unverified" and existing and existing.get("last_verdict") == "dropped":
+            # gh could not answer: do not overwrite a recorded drop with "unverified".
+            return {
+                **base,
+                "status": "needs_lookup",
+                "action": "perform_lookup",
+                "verdict": "dropped",
+                "display": make_display(existing, now_dt),
+                "day_count": existing["day_count"],
+                "miss_count": existing["miss_count"],
+                "frozen": False,
+                "fresh": False,
+                "detail": gh_result.get("detail", {}),
+                "lookup": lookup_directive(claim_type, identifier, meta, expect_state=want),
+            }
         recorded = record_result(claim_type, identifier, verdict, now=now,
                                  reason=gh_result["detail"].get("reason"), by="gh",
                                  pr_state=gh_result["detail"].get("state"))
