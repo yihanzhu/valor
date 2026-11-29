@@ -106,9 +106,9 @@ drafted **in the format the user already uses** -- not Valor's generic layout.
 
 1. Read the doc reference from `state.one_on_one.doc` (a Google Doc link/id or
    name). If unset, ask once ("What's your 1:1 doc? paste the link") and store:
-   `python3 ~/.valor/evidence_cli.py state-set --merge one_on_one '{"doc":"<ref>","format_notes":"","write_mode":"off","staging_doc":"","edit_lessons":[]}'`
-   (`state-set` replaces the whole object, so carry over any existing
-   `write_mode`/`staging_doc`/`edit_lessons` instead of resetting them).
+   `python3 ~/.valor/evidence_cli.py state-set --merge one_on_one '{"doc":"<ref>"}'`
+   (`--merge` changes only the fields you pass, so the saved `format_notes`,
+   `write_mode`, `staging_doc` and `edit_lessons` stay as they are).
 2. Discover a docs-read capability (a Drive/Docs MCP that reads file content, or
    a docs-related slash command). If none, use the §4.4 fallback.
 3. Read the **whole doc** -- every entry back to the first, and every tab --

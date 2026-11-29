@@ -377,7 +377,7 @@ schedules:
 3. Save it (enabled, meeting-derived, flips the day after each sync):
    ```bash
    python3 ~/.valor/evidence_cli.py state-set --merge project_focus \
-     '{"enabled": true, "mode": "meeting_derived", "flip": "after_sync", "current": "", "syncs": [{"project": "Project A", "match": "Project A Sync"}, {"project": "Project B", "match": "Project B Sync"}], "auto_sync_prep": false, "parked_projects": [], "meeting_catalog": []}'
+     '{"enabled": true, "mode": "meeting_derived", "flip": "after_sync", "current": "", "syncs": [{"project": "Project A", "match": "Project A Sync"}, {"project": "Project B", "match": "Project B Sync"}], "auto_sync_prep": false}'
    ```
    If the user already has `project_focus.auto_sync_prep` set, carry that value
    over instead of `false`.

@@ -397,3 +397,10 @@ def test_documented_partial_writes_use_merge():
         text = path.read_text().replace("\\\n", " ")
         for m in re.finditer(r"state-set( --merge)? (planning|one_on_one|project_focus) '", text):
             assert m.group(1), f"{path.name}: state-set {m.group(2)} without --merge"
+
+
+def test_a_state_file_with_invalid_utf8_is_quarantined_not_a_crash(home):
+    (home / "state.json").write_bytes(b'{"a": "\xff\xfe"')
+    s = cli._read_state()
+    assert set(DEFAULT_STATE) <= set(s)
+    assert list(home.glob("state.json.corrupt-*"))

@@ -958,7 +958,7 @@ def _read_state() -> dict:
     state_path = VALOR_HOME / "state.json"
     for attempt in range(3):
         try:
-            raw = state_path.read_text()
+            raw = state_path.read_text(errors="replace")  # bad bytes -> corrupt-JSON path
         except OSError:
             # Genuinely missing/unreadable -> start clean. cmd_context runs at every
             # session start, so a hard crash here would brick the whole agent rule.
