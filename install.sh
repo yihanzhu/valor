@@ -67,10 +67,33 @@ resolve_newer_release() {
 
 # Print manual update + pin instructions for a newer release $2 (installed $3, in
 # repo $1). Notify-only: it prints commands for the user to run, never runs them.
+# The printed install command keeps the hosts the user chose: an explicit
+# --target, else the targets recorded in ~/.valor/installed_targets at install
+# time. A bare `bash install.sh` installs into ALL hosts, so it is printed only
+# when all three were installed (or nothing is recorded, i.e. a legacy install).
+update_install_command() {
+    local repo_dir="$1" targets="" t cmd="" n=0
+    if [ "$TARGET_SET" = true ] && [ "$TARGET" != "all" ]; then
+        targets="$TARGET"
+    elif [ "$TARGET_SET" != true ] && [ -f "$VALOR_HOME/installed_targets" ]; then
+        targets="$(grep -E '^(claude-code|codex|cursor)$' "$VALOR_HOME/installed_targets" | sort -u | tr '\n' ' ')"
+    fi
+    for t in $targets; do n=$((n + 1)); done
+    if [ "$n" -eq 0 ] || [ "$n" -ge 3 ]; then
+        printf 'bash %q\n' "$repo_dir/install.sh"
+        return 0
+    fi
+    for t in $targets; do
+        [ -n "$cmd" ] && cmd+=" && "
+        cmd+="bash $(printf '%q' "$repo_dir/install.sh") --target $t"
+    done
+    echo "$cmd"
+}
+
 print_update_instructions() {
     local repo_dir="$1" tag="$2" installed="$3"
     echo "A new Valor release is available: $tag (installed: $installed)."
-    echo "  Update:  git -C \"$repo_dir\" fetch --tags && git -C \"$repo_dir\" checkout $tag && bash \"$repo_dir/install.sh\""
+    echo "  Update:  git -C $(printf '%q' "$repo_dir") fetch --tags && git -C $(printf '%q' "$repo_dir") checkout $tag && $(update_install_command "$repo_dir")"
     echo "  Pin:     after checkout, set \"update_check_interval_hours\": 0 in ~/.valor/state.json"
 }
 
@@ -121,7 +144,26 @@ VALOR_VERSION="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "unknown")"
 
 # --- Parse arguments ---
 TARGET="all"
+TARGET_SET=false   # true when --target was given on the command line
 CHECK_ONLY=false
+
+# Read --target first, so `--upgrade --target X` and `--target X --upgrade` agree.
+prescan=("$@")
+if [ "${#prescan[@]}" -gt 0 ] && [ "${prescan[$((${#prescan[@]} - 1))]}" = "--target" ]; then
+    echo "Missing value for --target (use 'claude-code', 'codex', 'cursor', or 'all')"
+    exit 1
+fi
+for ((i = 0; i + 1 < ${#prescan[@]}; i++)); do
+    if [ "${prescan[$i]}" = "--target" ]; then
+        case "${prescan[$((i + 1))]}" in
+            claude-code|codex|cursor|all) TARGET="${prescan[$((i + 1))]}"; TARGET_SET=true ;;
+            *)
+                echo "Unknown target: ${prescan[$((i + 1))]} (use 'claude-code', 'codex', 'cursor', or 'all')"
+                exit 1
+                ;;
+        esac
+    fi
+done
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -132,6 +174,7 @@ while [ "$#" -gt 0 ]; do
                 exit 1
             fi
             TARGET="$1"
+            TARGET_SET=true
             ;;
         --check)
             CHECK_ONLY=true
@@ -225,40 +268,37 @@ detect_integrations() {
     echo "{\"github\": $github, \"jira\": true, \"calendar\": true, \"news\": true}"
 }
 
-# --- Shared sed transforms for non-Claude-Code targets (stdin -> stdout) ---
-# Adding a new command? Update COMMAND_MAP above and add one line here.
+# --- Transforms for non-Claude-Code targets (stdin -> stdout) ---
+# All are built from COMMAND_MAP, so a new command needs no edit here.
+# A slash command `/valor-x` is rewritten only as a whole word: not when it is
+# the tail of a longer path or name (left) and not when more name or path
+# follows (right).
 apply_shared_transforms() {
-    sed \
-        -e 's|/valor-briefing|valor-morning-briefing skill|g' \
-        -e 's|/valor-pr-review|valor-pr-review-coach skill|g' \
-        -e 's|/valor-design-doc|valor-design-doc-coach skill|g' \
-        -e 's|/valor-weekly|valor-weekly-reflection skill|g' \
-        -e 's|/valor-wrapup|valor-evening-wrapup skill|g' \
-        -e 's|/valor-sync-prep|valor-sync-prep skill|g' \
-        -e 's|/valor-reflection|valor-performance-reflection skill|g' \
-        -e 's|/valor-upward-feedback|valor-upward-feedback skill|g' \
-        -e 's|/valor-prep|valor-prep skill|g' \
-        -e 's|/valor-setup|valor-setup skill|g' \
-        -e 's|/valor-pr-console|valor-pr-review-console skill|g' \
-        -e 's|Bash tool|Shell tool|g'
+    local args=(-E) entry cc_name skill_name pass
+    # Two passes: the first match also consumes the character after it, so two
+    # references one character apart (`/valor-a /valor-a`) need a second sweep.
+    for pass in 1 2; do
+        for entry in "${COMMAND_MAP[@]}"; do
+            IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
+            args+=(-e "s#(^|[^A-Za-z0-9_.~])/${cc_name}([^A-Za-z0-9_/-]|\$)#\\1${skill_name} skill\\2#g")
+        done
+    done
+    args+=(-e 's#Bash tool#Shell tool#g')
+    sed "${args[@]}"
 }
 
-# --- Backtick command references -> skill paths for a target dir (stdin -> stdout) ---
-# Run BEFORE apply_shared_transforms so the more specific patterns match first.
+# Backtick command references in the agent rule -> skill paths for a target dir.
+# Stage 1 swaps each `/valor-x` command for a placeholder, stage 2 runs the shared
+# transforms (the placeholder holds no slash command, so nothing is rewritten
+# twice), stage 3 expands the placeholder to the real skill path.
 apply_rule_transforms() {
-    local target_dir="$1"
-    sed \
-        -e "s|\`/valor-briefing\` command|\`~/$target_dir/skills/valor-morning-briefing/SKILL.md\`|g" \
-        -e "s|\`/valor-pr-review\` command|\`~/$target_dir/skills/valor-pr-review-coach/SKILL.md\`|g" \
-        -e "s|\`/valor-design-doc\` command|\`~/$target_dir/skills/valor-design-doc-coach/SKILL.md\`|g" \
-        -e "s|\`/valor-weekly\` command|\`~/$target_dir/skills/valor-weekly-reflection/SKILL.md\`|g" \
-        -e "s|\`/valor-wrapup\` command|\`~/$target_dir/skills/valor-evening-wrapup/SKILL.md\`|g" \
-        -e "s|\`/valor-sync-prep\` command|\`~/$target_dir/skills/valor-sync-prep/SKILL.md\`|g" \
-        -e "s|\`/valor-reflection\` command|\`~/$target_dir/skills/valor-performance-reflection/SKILL.md\`|g" \
-        -e "s|\`/valor-upward-feedback\` command|\`~/$target_dir/skills/valor-upward-feedback/SKILL.md\`|g" \
-        -e "s|\`/valor-prep\` command|\`~/$target_dir/skills/valor-prep/SKILL.md\`|g" \
-        -e "s|\`/valor-setup\` command|\`~/$target_dir/skills/valor-setup/SKILL.md\`|g" \
-        -e "s|\`/valor-pr-console\` command|\`~/$target_dir/skills/valor-pr-review-console/SKILL.md\`|g"
+    local target_dir="$1" args=(-E) entry cc_name skill_name
+    for entry in "${COMMAND_MAP[@]}"; do
+        IFS=':' read -r _ cc_name skill_name _ <<< "$entry"
+        args+=(-e "s#\`/${cc_name}\` command#@@VALOR_SKILL=${skill_name}@@#g")
+    done
+    sed "${args[@]}" | apply_shared_transforms \
+        | sed -E "s#@@VALOR_SKILL=([a-z0-9-]+)@@#\`~/${target_dir}/skills/\\1/SKILL.md\`#g"
 }
 
 # --- Generate Cursor .mdc from the universal agent rule ---
@@ -271,14 +311,14 @@ generate_cursor_rule() {
         echo 'alwaysApply: true'
         echo '---'
         echo ""
-        apply_rule_transforms ".cursor" < "$src" | apply_shared_transforms
+        apply_rule_transforms ".cursor" < "$src"
     } > "$dst"
 }
 
 # --- Generate Codex AGENTS.md content from the universal agent rule (stdout) ---
 generate_codex_rule_content() {
     local src="$1"
-    apply_rule_transforms ".codex" < "$src" | apply_shared_transforms
+    apply_rule_transforms ".codex" < "$src"
 }
 
 # --- Generate SKILL.md from a command file (shared by Cursor and Codex) ---
@@ -335,6 +375,10 @@ check_drift() {
         if [ ! -f "$dst" ]; then
             echo "[MISSING] $dst"
             drift_count=$((drift_count + 1))
+        elif [ "$(basename "$dst")" = "career_framework.md" ]; then
+            # The user's own file: install keeps it and users customise it, so
+            # only its existence is checked, never its bytes.
+            echo "[OK]      $dst (yours; not compared)"
         elif ! diff -q "$src" "$dst" > /dev/null 2>&1; then
             echo "[DRIFT]   $dst"
             drift_count=$((drift_count + 1))
@@ -351,15 +395,11 @@ check_drift() {
         if [ ! -f "$rule_dest" ]; then
             echo "[MISSING] $rule_dest"
             drift_count=$((drift_count + 1))
-        elif grep -q "$marker_start" "$rule_dest" 2>/dev/null; then
-            local tmp_extracted
-            tmp_extracted=$(mktemp)
-            sed -n "/$marker_start/,/$marker_end/{
-                /$marker_start/d
-                /$marker_end/d
-                p
-            }" "$rule_dest" > "$tmp_extracted"
-            if ! diff -q "$RULE_SOURCE" "$tmp_extracted" > /dev/null 2>&1; then
+        elif tmp_extracted=$(mktemp); valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; extract_rc=$?; [ "$extract_rc" -ne 1 ]; then
+            if [ "$extract_rc" -eq 3 ]; then
+                echo "[DRIFT]   $rule_dest (valor section is not exactly one block)"
+                drift_count=$((drift_count + 1))
+            elif ! diff -q <(awk 1 "$RULE_SOURCE") "$tmp_extracted" > /dev/null 2>&1; then
                 echo "[DRIFT]   $rule_dest (valor section)"
                 drift_count=$((drift_count + 1))
             else
@@ -367,6 +407,7 @@ check_drift() {
             fi
             rm -f "$tmp_extracted"
         else
+            rm -f "${tmp_extracted:-}"
             echo "[MISSING] $rule_dest (no valor section)"
             drift_count=$((drift_count + 1))
         fi
@@ -377,18 +418,14 @@ check_drift() {
         if [ ! -f "$rule_dest" ]; then
             echo "[MISSING] $rule_dest"
             drift_count=$((drift_count + 1))
-        elif grep -q "$marker_start" "$rule_dest" 2>/dev/null; then
-            local tmp_extracted
-            tmp_extracted=$(mktemp)
-            sed -n "/$marker_start/,/$marker_end/{
-                /$marker_start/d
-                /$marker_end/d
-                p
-            }" "$rule_dest" > "$tmp_extracted"
+        elif tmp_extracted=$(mktemp); valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; extract_rc=$?; [ "$extract_rc" -ne 1 ]; then
             local tmp_expected
             tmp_expected=$(mktemp)
-            generate_codex_rule_content "$RULE_SOURCE" > "$tmp_expected"
-            if ! diff -q "$tmp_expected" "$tmp_extracted" > /dev/null 2>&1; then
+            generate_codex_rule_content "$RULE_SOURCE" | awk 1 > "$tmp_expected"
+            if [ "$extract_rc" -eq 3 ]; then
+                echo "[DRIFT]   $rule_dest (valor section is not exactly one block)"
+                drift_count=$((drift_count + 1))
+            elif ! diff -q "$tmp_expected" "$tmp_extracted" > /dev/null 2>&1; then
                 echo "[DRIFT]   $rule_dest (valor section)"
                 drift_count=$((drift_count + 1))
             else
@@ -396,6 +433,7 @@ check_drift() {
             fi
             rm -f "$tmp_extracted" "$tmp_expected"
         else
+            rm -f "${tmp_extracted:-}"
             echo "[MISSING] $rule_dest (no valor section)"
             drift_count=$((drift_count + 1))
         fi
@@ -675,6 +713,145 @@ prune_orphans() {
     fi
 }
 
+# Remember which hosts Valor is installed in, so the printed update command can
+# keep them (see update_install_command).
+record_installed_target() {
+    local t="$1"
+    mkdir -p "$VALOR_HOME"
+    python3 - "$VALOR_HOME/installed_targets" "$t" <<'PYEOF'
+import os, sys, tempfile
+path, new = sys.argv[1:3]
+valid = {"claude-code", "codex", "cursor"}
+have = set()
+try:
+    have = {l.strip() for l in open(path, encoding="utf-8", errors="replace")} & valid
+except FileNotFoundError:
+    pass
+except OSError as exc:  # unreadable: do not overwrite what we cannot read
+    sys.stderr.write("  [WARN] cannot read %s (%s); installed-target record not updated\n" % (path, exc))
+    sys.exit(0)
+have.add(new)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w") as f:
+    f.write("".join(x + "\n" for x in sorted(have)))
+os.replace(tmp, path)
+PYEOF
+}
+
+# Remove the Valor block(s) from $1 before it is rewritten. Markers must be whole
+# lines. Every BEGIN must be followed by an END before the next BEGIN. If any is
+# not, nothing is touched, the file stays exactly as it was and this fails:
+# deleting from BEGIN to the end of the file would destroy the user's own lines.
+VALOR_MARK_S="# --- BEGIN VALOR ---"
+VALOR_MARK_E="# --- END VALOR ---"
+# Modes:
+#   check    validate the markers and that the file can be rewritten
+#   extract  print the body of the Valor block; exit 1 if none or malformed,
+#            exit 3 if there is not exactly ONE block
+#   install  validate, then write (rest of the file with every Valor block
+#            removed) + (new block from the content file) in ONE temp file and
+#            replace the real file. A symlink is followed and stays a link; the
+#            mode is kept. Nothing is written if validation or writability fails.
+valor_block() {
+    local mode="$1" file="$2" content="${3:-}"
+    [ -f "$file" ] || [ "$mode" = install ] || [ "$mode" = check ] || return 0
+    python3 - "$mode" "$file" "$VALOR_MARK_S" "$VALOR_MARK_E" "$content" <<'PYEOF'
+import os, shutil, sys, tempfile
+mode, path, begin, end, content_path = sys.argv[1:6]
+begin, end = begin.encode(), end.encode()
+try:
+    with open(path, "rb") as f:
+        raw = f.read()
+except FileNotFoundError:
+    raw = b""
+# Split on LF only, keep line endings; a marker is a line that is EXACTLY the
+# marker (CR allowed): indented or inline text is the user's own content.
+lines = raw.split(b"\n") if raw else []
+if raw.endswith(b"\n"):
+    lines.pop()
+def kind(line):
+    t = line[:-1] if line.endswith(b"\r") else line
+    return "B" if t == begin else ("E" if t == end else "")
+out, bodies, i, bad = [], [], 0, False
+while i < len(lines):
+    if kind(lines[i]) == "B":
+        j = i + 1
+        while j < len(lines) and not kind(lines[j]):
+            j += 1
+        if j >= len(lines) or kind(lines[j]) != "E":
+            bad = True
+            break
+        bodies.append(lines[i + 1:j])
+        if out and out[-1] == b"":
+            out.pop()  # the one empty line the installer adds before the block
+        i = j + 1
+    else:
+        out.append(lines[i])
+        i += 1
+def stop(msg):
+    sys.stderr.write("  [STOP] %s\n         Left the file unchanged. Fix it, then re-run.\n" % msg)
+    sys.exit(1)
+if mode == "extract":
+    if bad or not bodies:
+        sys.exit(1)
+    if len(bodies) != 1:
+        sys.exit(3)
+    sys.stdout.buffer.write(b"".join(l + b"\n" for l in bodies[0]))
+    sys.exit(0)
+if bad:
+    stop("%s has a '%s' line with no '%s' line after it." % (path, begin.decode(), end.decode()))
+real = os.path.realpath(path)
+if os.path.exists(real):
+    if not os.access(real, os.W_OK):
+        stop("%s is not writable." % path)
+    folder = os.path.dirname(real) or "."
+else:
+    # Not created yet: the nearest existing parent must be writable.
+    folder = os.path.dirname(real)
+    while folder and not os.path.isdir(folder):
+        folder = os.path.dirname(folder)
+    folder = folder or "."
+if not (os.access(folder, os.W_OK) and os.access(folder, os.X_OK)):
+    stop("the folder %s is not writable, so %s cannot be written." % (folder, path))
+if mode == "install":
+    with open(content_path, "rb") as f:
+        content = f.read()
+    if content and not content.endswith(b"\n"):
+        content += b"\n"
+    data = b"\n".join(out) + (b"\n" if out else b"")
+    data += b"\n" + begin + b"\n" + content + end + b"\n"
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if os.path.exists(real):
+            shutil.copymode(real, tmp)
+        else:
+            um = os.umask(0)
+            os.umask(um)
+            os.chmod(tmp, 0o666 & ~um)  # a new file honours the user's umask
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+PYEOF
+}
+
+# Validate both user rule files BEFORE any install step writes anything, so a
+# malformed file cannot leave a half-finished install.
+preflight_rule_files() {
+    local t
+    for t in "$@"; do
+        case "$t" in
+            claude-code) valor_block check "$HOME/.claude/CLAUDE.md" || return 1 ;;
+            codex) valor_block check "$HOME/.codex/AGENTS.md" || return 1 ;;
+        esac
+    done
+}
+
 install_target_compact() {
     local t="$1"
     local label=""
@@ -687,15 +864,7 @@ install_target_compact() {
             local ccmds="$cdir/commands"
             mkdir -p "$cdir" "$ccmds"
 
-            local marker_s="# --- BEGIN VALOR ---"
-            local marker_e="# --- END VALOR ---"
-            if [ -f "$cdir/CLAUDE.md" ] && grep -q "$marker_s" "$cdir/CLAUDE.md" 2>/dev/null; then
-                local tmp_f
-                tmp_f=$(mktemp)
-                sed "/$marker_s/,/$marker_e/d" "$cdir/CLAUDE.md" > "$tmp_f"
-                mv "$tmp_f" "$cdir/CLAUDE.md"
-            fi
-            { echo ""; echo "$marker_s"; cat "$RULE_SOURCE"; echo "$marker_e"; } >> "$cdir/CLAUDE.md"
+            valor_block install "$cdir/CLAUDE.md" "$RULE_SOURCE" || exit 1
 
             for entry in "${COMMAND_MAP[@]}"; do
                 IFS=':' read -r src_name cc_name skill_name description <<< "$entry"
@@ -713,15 +882,11 @@ install_target_compact() {
             local cskills="$cdir/skills"
             mkdir -p "$cdir"
 
-            local marker_s="# --- BEGIN VALOR ---"
-            local marker_e="# --- END VALOR ---"
-            if [ -f "$cdir/AGENTS.md" ] && grep -q "$marker_s" "$cdir/AGENTS.md" 2>/dev/null; then
-                local tmp_f
-                tmp_f=$(mktemp)
-                sed "/$marker_s/,/$marker_e/d" "$cdir/AGENTS.md" > "$tmp_f"
-                mv "$tmp_f" "$cdir/AGENTS.md"
-            fi
-            { echo ""; echo "$marker_s"; generate_codex_rule_content "$RULE_SOURCE"; echo "$marker_e"; } >> "$cdir/AGENTS.md"
+            local rule_tmp
+            rule_tmp=$(mktemp)
+            generate_codex_rule_content "$RULE_SOURCE" > "$rule_tmp"
+            valor_block install "$cdir/AGENTS.md" "$rule_tmp" || { rm -f "$rule_tmp"; exit 1; }
+            rm -f "$rule_tmp"
 
             for entry in "${COMMAND_MAP[@]}"; do
                 IFS=':' read -r src_name cc_name skill_name description <<< "$entry"
@@ -756,6 +921,7 @@ install_target_compact() {
             echo "  [OK] $cmd_count skills -> ~/.cursor/skills/"
             ;;
     esac
+    record_installed_target "$t"
 }
 
 # Run check_drift for a target, only print DRIFT/MISSING lines (silent if clean)
@@ -824,6 +990,7 @@ if [ "$TARGET" = "all" ]; then
     echo ""
     echo "=== Valor Installer ==="
     echo ""
+    preflight_rule_files claude-code codex || exit 1
     install_shared
     echo ""
     for t in claude-code codex cursor; do
@@ -855,6 +1022,7 @@ fi
 
 echo "=== Valor Installer ($TARGET) ==="
 echo ""
+preflight_rule_files "$TARGET" || exit 1
 install_shared
 echo ""
 install_target_compact "$TARGET"
