@@ -68,8 +68,11 @@ def _skipped(path: str) -> bool:
 def tracked_paths() -> list[str]:
     """Tracked paths from the index, NUL-separated so names with spaces or
     non-ASCII characters are read exactly. A git failure is a setup error."""
-    r = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=False)
-    if r.returncode != 0:
+    try:
+        r = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=False)
+    except OSError:
+        r = None
+    if r is None or r.returncode != 0:
         print("hygiene: cannot list tracked files (git ls-files failed)", file=sys.stderr)
         sys.exit(2)
     return [os.fsdecode(p) for p in r.stdout.split(b"\0") if p]
@@ -96,9 +99,9 @@ def load_exact_patterns(denylist_path: str) -> list[re.Pattern]:
             continue
         try:
             patterns.append(re.compile(term, re.IGNORECASE))
-        except re.error as exc:
+        except re.error:
             # Never echo the entry: in CI it would print a secret term.
-            print(f"warning: skipping invalid denylist pattern (entry {n}): {exc.msg}", file=sys.stderr)
+            print(f"warning: skipping invalid denylist pattern (entry {n}): (not shown)", file=sys.stderr)
     return patterns
 
 
@@ -124,11 +127,19 @@ def scan_line(line: str, exact: list[re.Pattern], honor_ignore: bool = True) -> 
 
 def iter_staged_added():
     """Yield (path, lineno, text) for added lines in the staged diff."""
-    diff = run(["git", "diff", "--cached", "--unified=0", "--no-color"])
+    try:
+        r = subprocess.run(["git", "diff", "--cached", "--unified=0", "--no-color"],
+                           capture_output=True, text=True, check=False)
+    except OSError:
+        r = None
+    if r is None or r.returncode != 0:
+        print("hygiene: cannot read the staged diff (git diff failed)", file=sys.stderr)
+        sys.exit(2)
+    diff = r.stdout
     path, new_ln = None, 0
     for line in diff.splitlines():
         if line.startswith("+++ "):
-            target = line[4:]
+            target = line[4:].rstrip("\t")  # git adds a tab after names with spaces
             path = target[2:] if target.startswith("b/") else None
         elif line.startswith("@@"):
             m = re.search(r"\+(\d+)", line)

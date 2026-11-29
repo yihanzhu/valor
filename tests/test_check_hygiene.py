@@ -203,8 +203,46 @@ def test_ignore_marker_in_a_path_does_not_hide_a_path_finding(tmp_path):
 
 
 def test_path_with_spaces_and_non_ascii_is_scanned_exactly(tmp_path):
-    _repo_with_path(tmp_path, "dir one/café acmeterm.md")
-    assert _run_in(tmp_path, "tree").returncode == 1
+    # The only match is in the body, so the scanner must open the exact path.
+    name = "dir one/caf\u00e9 file.md"
+    _repo_with_path(tmp_path, name)
+    (tmp_path / name).write_text("mentions acmeterm inside\n")
+    r = _run_in(tmp_path, "tree")
+    assert r.returncode == 1 and f"{name}:1" in r.stderr
+
+
+def test_staged_redaction_hides_a_matched_path_with_spaces(tmp_path):
+    name = "my acmeterm dir/f.md"
+    _repo_with_path(tmp_path, name)
+    (tmp_path / name).write_text("mentions acmeterm inside\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    env = {**os.environ, "HYGIENE_DENYLIST": r"\bacmeterm\b"}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "staged", "--redact", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 1 and "acmeterm" not in r.stderr
+
+
+def test_staged_diff_failure_is_a_setup_error(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.algorithm",
+           "GIT_CONFIG_VALUE_0": "bogus"}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "staged", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 2 and "OK" not in r.stdout
+
+
+def test_missing_git_is_a_setup_error(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    env = {**os.environ, "PATH": str(tmp_path / "empty")}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "ci", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 2
 
 
 def test_git_failure_is_a_setup_error_not_a_pass(tmp_path):
@@ -222,10 +260,11 @@ def test_denylist_exemption_is_the_exact_file_only(tmp_path):
 
 
 def test_invalid_denylist_entry_is_not_echoed(tmp_path):
-    env = {**os.environ, "HYGIENE_DENYLIST": "secretterm(["}
+    env = {**os.environ, "HYGIENE_DENYLIST": "(?P=secretterm)"}
     _repo_with_path(tmp_path, "a.md")
     r = subprocess.run(
         [sys.executable, str(SCRIPT), "--mode", "ci", "--denylist", str(tmp_path / "none")],
         cwd=tmp_path, capture_output=True, text=True, env=env,
     )
     assert "secretterm" not in r.stderr
+    assert "invalid denylist pattern" in r.stderr
