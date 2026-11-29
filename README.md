@@ -288,8 +288,8 @@ Commands:
 Natural language also works:
 
 - "start my day"
-- "review PR #892"
-- "build a review console for #892"
+- "review PR #123"
+- "build a review console for #123"
 - "design doc for PROJ-123"
 - "what did I do this week"
 - "wrap up"

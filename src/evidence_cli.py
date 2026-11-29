@@ -944,7 +944,7 @@ def _migrate_state_in_memory(state: dict) -> dict:
         if not isinstance(pr.get("completed_goals"), list):
             pr["completed_goals"] = []
     # `standing_rules` are durable sequencing/priority corrections the user made
-    # (e.g. "READ after WRITE in prod") that future briefings honor so they're
+    # (e.g. "B after A ships") that future briefings honor so they're
     # never re-corrected. Kept as a SEPARATE top-level key — NOT inside
     # `prioritization` — so the weekly goal-refresh (which rewrites the whole
     # prioritization block) can never accidentally drop them. Correcting the order

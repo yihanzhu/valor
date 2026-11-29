@@ -171,7 +171,7 @@ def test_github_merged_auto_resolves(verify_db, monkeypatch):
     verify, _, _ = verify_db
     monkeypatch.setattr(verify, "gh_available", lambda: True)
     monkeypatch.setattr(verify, "_run_gh", lambda args: {
-        "state": "MERGED", "title": "rollback DAG", "url": "http://x", "mergedAt": "t"})
+        "state": "MERGED", "title": "rollback job", "url": "http://x", "mergedAt": "t"})
     r = verify.check_artifact("github_pr", "ExampleOrg/repo#123", now=T0)
     assert r["action"] == "checked" and r["verdict"] == "resolved"
     assert r["detail"]["state"] == "MERGED"
@@ -430,9 +430,9 @@ def test_six_day_phantom_regression(verify_db):
 # --- Canonical identifiers ------------------------------------------------
 def test_github_pr_identifier_variants_share_one_claim(verify_db):
     verify, _, _ = verify_db
-    assert verify.claim_hash("github_pr", "ExampleOrg/x#1411") == \
-        verify.claim_hash("github_pr", "  exampleorg/X#1411 ")
-    assert verify.claim_hash("github_pr", "1411") == verify.claim_hash("github_pr", "#1411")
+    assert verify.claim_hash("github_pr", "ExampleOrg/x#123") == \
+        verify.claim_hash("github_pr", "  exampleorg/X#123 ")
+    assert verify.claim_hash("github_pr", "123") == verify.claim_hash("github_pr", "#123")
     # bare 'repo#N' adopts github_owner from state (fixture: ExampleOrg)
     assert verify.canonical_identifier("github_pr", "repo#123") == "ExampleOrg/repo#123"
     assert verify.claim_hash("github_pr", "repo#123") == \
@@ -446,7 +446,7 @@ def test_jira_identifier_canonicalizes_to_upper_key(verify_db):
 
 
 def test_heal_merges_legacy_fragments(verify_db):
-    """The live-cache fork: github_pr|1411 and github_pr|owner/repo#1411 held
+    """The live-cache fork: github_pr|123 and github_pr|owner/repo#123 held
     separate day-counters for the same PR. reconcile must merge them, keeping
     the larger counters (the chronic streak is the signal)."""
     import hashlib
@@ -454,23 +454,23 @@ def test_heal_merges_legacy_fragments(verify_db):
     verify, _, _ = verify_db
     conn = sqlite3.connect(verify.DB_PATH)
     verify.ensure_table(conn)
-    legacy_hash = hashlib.sha1("github_pr|1411".encode()).hexdigest()
+    legacy_hash = hashlib.sha1("github_pr|123".encode()).hexdigest()
     conn.execute(
         "INSERT INTO claim_verifications (claim_hash, claim_type, identifier,"
         " last_verdict, miss_count, day_count, frozen, first_seen, created_at,"
         " updated_at, metadata) VALUES (?,?,?,?,?,?,?,?,?,?, '{}')",
-        (legacy_hash, "github_pr", "1411", "unresolved", 3, 3, 0,
+        (legacy_hash, "github_pr", "123", "unresolved", 3, 3, 0,
          "2026-06-06T09:00:00+00:00", "2026-06-06T09:00:00+00:00",
          "2026-06-06T09:00:00+00:00"),
     )
     conn.commit()
     conn.close()
-    verify.record_result("github_pr", "ExampleOrg/repo#1411", "unresolved", now=T0)
+    verify.record_result("github_pr", "ExampleOrg/repo#123", "unresolved", now=T0)
     r = verify.reconcile(auto=False, now=T0)
     assert r["healed"], "legacy fragment should have been merged"
-    merged = verify.get_claim("github_pr", "ExampleOrg/repo#1411")
+    merged = verify.get_claim("github_pr", "ExampleOrg/repo#123")
     assert merged["day_count"] == 3  # max(legacy 3, fresh 1)
-    assert verify.get_claim("github_pr", "#1411") is None  # fragment row deleted
+    assert verify.get_claim("github_pr", "#123") is None  # fragment row deleted
 
 
 # --- register --------------------------------------------------------------
@@ -496,19 +496,19 @@ def test_register_rejects_bare_pr_number(verify_db):
     import pytest
     verify, _, _ = verify_db
     with pytest.raises(ValueError, match="owner/repo#N"):
-        verify.register_claim("github_pr", "1411", now=T0)
+        verify.register_claim("github_pr", "123", now=T0)
 
 
 def test_register_builds_scoped_slack_lookup(verify_db):
     verify, _, _ = verify_db
     out = verify.register_claim(
-        "slack", "#data-eng: Sam spec follow-up",
-        recipe={"channel": "#data-eng", "keywords": "spec review",
+        "slack", "#team-channel: Sam spec follow-up",
+        recipe={"channel": "#team-channel", "keywords": "spec review",
                 "drafted_at": "2026-06-10"},
         asserted_state="not sent", now=T0)
     assert out["action"] == "perform_lookup"
     q = out["lookup"]["query"]
-    assert "in:#data-eng" in q and "from:me" in q
+    assert "in:#team-channel" in q and "from:me" in q
     assert '"spec review"' in q and "after:2026-06-10" in q
 
 
