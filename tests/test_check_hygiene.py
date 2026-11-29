@@ -283,7 +283,8 @@ def _run_env(tmp_path, mode, env_extra, args=()):
 def test_an_invalid_denylist_pattern_fails_in_every_mode_without_echoing_it(tmp_path):
     _repo_with_path(tmp_path, "a.md")
     (tmp_path / "t.txt").write_text("x\n")
-    for mode, args in (("ci", ()), ("tree", ()), ("staged", ()), ("text", ("--input-file", "t.txt"))):
+    for mode, args in (("ci", ()), ("tree", ()), ("staged", ()), ("text", ("--input-file", "t.txt")),
+                       ("msg", ("--commit-msg-file", "t.txt"))):
         r = _run_env(tmp_path, mode, {"HYGIENE_DENYLIST": "good\nsecret(term\n"}, args)
         assert r.returncode == 2, (mode, r.stdout, r.stderr)
         assert "secret" not in r.stderr and "entry 2" in r.stderr
@@ -327,18 +328,48 @@ def _workflow(name):
     return (REPO / ".github" / "workflows" / name).read_text()
 
 
+def _job_block(workflow, job):
+    text = _workflow(workflow)
+    block = text.split(f"\n  {job}:", 1)[1]
+    return re.split(r"\n  [a-z-]+:\n", block, maxsplit=1)[0]
+
+
+def _code_lines(block):
+    return "\n".join(ln for ln in block.splitlines() if not ln.lstrip().startswith("#"))
+
+
 def test_hygiene_pr_rescans_when_the_title_or_body_is_edited():
-    text = _workflow("hygiene-pr.yml")
-    assert "edited" in text.split("on:", 1)[1].split("permissions:", 1)[0]
-    assert "types: [opened, synchronize, reopened, edited]" in text
+    assert "types: [opened, synchronize, reopened, edited]" in _code_lines(_workflow("hygiene-pr.yml"))
+
+
+def test_hygiene_pr_reads_the_text_from_the_event_file_not_from_env():
+    code = _code_lines(_job_block("hygiene-pr.yml", "hygiene-pr"))
+    assert "GITHUB_EVENT_PATH" in code
+    assert "github.event.pull_request.title" not in code and "github.event.pull_request.body" not in code
 
 
 def test_main_pushes_scan_the_new_head_commit_message():
-    text = _workflow("tests.yml")
-    assert "github.ref == 'refs/heads/main'" in text
-    assert "git log -1 --format=%B" in text
-    assert "--mode text --input-file head_msg.txt --redact" in text
+    code = _code_lines(_job_block("tests.yml", "hygiene"))
+    step = code.split("- name: Scan the newest main commit message for company info", 1)[1]
+    assert "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" in step
+    assert "git log -1 --format=%B > head_msg.txt" in step
+    assert "--mode text --input-file head_msg.txt --redact" in step
 
 
 def test_workflow_comments_do_not_claim_checks_that_do_not_exist():
-    assert "file/commit scans" not in _workflow("hygiene-pr.yml")
+    assert not re.search(r"file/commit\s+#?\s*scans", _workflow("hygiene-pr.yml"))
+    assert "commit scans" not in _workflow("hygiene-pr.yml")
+
+
+def test_a_symlink_target_with_a_banned_term_is_flagged(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    (tmp_path / "link").symlink_to("somewhere/acmeterm/missing")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    r = _run_env(tmp_path, "tree", {"HYGIENE_DENYLIST": r"\bacmeterm\b"})
+    assert r.returncode == 1
+
+
+def test_a_pathological_pattern_is_reported_by_entry_number(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    r = _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": "a{99999999999}"})
+    assert r.returncode == 2 and "Traceback" not in r.stderr and "entry 1" in r.stderr
