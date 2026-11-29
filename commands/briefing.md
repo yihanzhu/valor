@@ -336,8 +336,8 @@ Use `context.briefing_meta.tone_tier` (pre-computed from briefing count):
   action matters. E.g., "Cross-team PR reviews build Leadership visibility --
   senior engineers are expected to review beyond their direct scope."
 - **developing:** Concise nudges with data. E.g., "Cross-team review
-  ratio: 10% (target: 25%). Sarah's #892 is a good candidate."
-- **established:** Data only. E.g., "Cross-team: 10/25%. #892 available."
+  ratio: 10% (target: 25%). Sam's #123 is a good candidate."
+- **established:** Data only. E.g., "Cross-team: 10/25%. #123 available."
 
 ### 5.5 Project Focus (filter to the current project — run before Priorities)
 
@@ -514,8 +514,7 @@ the plan schedules the *right* work — not just the most recently-updated ticke
 goal). Read the inputs from the session-start context: `context.prioritization`
 (`week_goals` — this week's ordered goals; `week_goals_stale`; `week_start_current`
 — the authoritative ISO-Monday) and `context.standing_rules` (durable
-sequencing/priority corrections, e.g. *"READ pipeline waits until WRITE is in
-prod"*; a separate top-level field).
+sequencing/priority corrections, e.g. *"Task B waits until task A ships"*; a separate top-level field).
 
 **Refresh goals when stale — silently, never ask.** If `week_goals_stale` is true
 (new week) or `week_goals` is empty, and a docs reader is available and
@@ -554,7 +553,7 @@ signal first, the scan only as a backstop:
 
 A goal retired by **either** pass is shown "✓ done (per wrap-up / <date>
 evidence)" and **stops generating tasks** — the failure mode is a finished goal
-re-spawning a deep block every morning ("test in pre-prod" planned twice after
+re-spawning a deep block every morning ("test in staging" planned twice after
 the pipeline was already deployed and exercised). A genuine residual (e.g.
 "re-validate after the fix-PR merges") is gated on its blocker — a Held item,
 not a revival of the goal.
@@ -578,14 +577,14 @@ week — e.g. *"3 working days this week (off [days]) against [N] open goals"* �
 flag it so the user can defer or descope rather than silently carrying a full
 week's goals into a short one.
 
-**Make corrections stick.** When the user corrects the order ("READ should wait for
-WRITE in prod"; "X is this week's focus, not Y"), append it to the `standing_rules`
+**Make corrections stick.** When the user corrects the order ("B should wait for
+task A to ship"; "X is this week's focus, not Y"), append it to the `standing_rules`
 key so the next briefing honors it automatically — they shouldn't re-correct the
 same thing weekly. Re-emit the existing rules from `context.standing_rules` plus the
 new one (`state-set` replaces the whole list — never drop an existing rule):
 ```bash
 python3 ~/.valor/evidence_cli.py state-set standing_rules \
-  '[<existing rules from context.standing_rules>, "READ pipeline waits until WRITE is in prod"]'
+  '[<existing rules from context.standing_rules>, "Task B waits until task A ships"]'
 ```
 Keep rules short and stable; if a correction contradicts an existing rule, replace
 that rule rather than stacking a conflicting one. `standing_rules` and `week_goals`
@@ -869,7 +868,7 @@ with a specific statement describing what they did:
 python3 ~/.valor/evidence_cli.py add \
     --activity pr_review_cross_team \
     --competency collaboration \
-    --statement "Reviewed cross-team PR #892 from Sarah -- flagged missing error handling in retry logic" \
+    --statement "Reviewed cross-team PR #123 from Sarah -- flagged missing error handling in retry logic" \
     --agent valor-morning-briefing
 ```
 

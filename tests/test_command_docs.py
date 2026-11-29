@@ -385,6 +385,25 @@ def test_prep_captures_week_goals():
     assert "prioritization" in text
 
 
+def test_prep_learns_from_what_the_user_kept():
+    """Before drafting, prep diffs its last draft against the entry the user
+    kept, stores content-free shape rules, and lets them override defaults."""
+    text = Path("commands/prep.md").read_text()
+    assert "2.6.1 Learn from what the user kept" in text
+    assert "edit_lessons" in text
+    assert "rules are about shape" in text  # never store entry text or ids
+    assert "override the generic" in text
+    # A cut is a quality signal: never infer "leave it empty" or "user writes it".
+    assert "quality signal, not a structural one" in text
+    assert "ask the user once in chat" in text
+    assert "not *whether*" in text
+    # Learn from the whole doc and every draft pair, not just the latest entry.
+    assert "Read the **whole doc**" in text
+    assert "Pair every staging-doc entry" in text
+    setup = Path("commands/setup.md").read_text()
+    assert '"edit_lessons":[]' in setup  # state-set carries the field over
+
+
 # --- Install script tests ---
 
 def test_install_script_syntax():
@@ -975,8 +994,8 @@ def test_briefing_checks_overnight_replies():
 
 
 def test_briefing_retires_completed_week_goals():
-    """A finished week goal must stop generating tasks (the pre-prod test was
-    re-planned twice after the pipeline was already deployed and exercised) —
+    """A finished week goal must stop generating tasks (the staging test was
+    re-planned twice after the job was already deployed and exercised) —
     the briefing checks the week's evidence before ranking against a goal."""
     text = Path("commands/briefing.md").read_text()
     assert "Retire completed goals" in text

@@ -106,21 +106,80 @@ drafted **in the format the user already uses** -- not Valor's generic layout.
 
 1. Read the doc reference from `state.one_on_one.doc` (a Google Doc link/id or
    name). If unset, ask once ("What's your 1:1 doc? paste the link") and store:
-   `python3 ~/.valor/evidence_cli.py state-set one_on_one '{"doc":"<ref>","format_notes":"","write_mode":"off","staging_doc":""}'`
+   `python3 ~/.valor/evidence_cli.py state-set one_on_one '{"doc":"<ref>","format_notes":"","write_mode":"off","staging_doc":"","edit_lessons":[]}'`
    (`state-set` replaces the whole object, so carry over any existing
-   `write_mode`/`staging_doc` instead of resetting them).
+   `write_mode`/`staging_doc`/`edit_lessons` instead of resetting them).
 2. Discover a docs-read capability (a Drive/Docs MCP that reads file content, or
    a docs-related slash command). If none, use the §4.4 fallback.
-3. Read the doc and study the **most recent 1-2 entries** to infer the format:
-   section labels (verbatim), their order, bullet vs numbered convention and
-   nesting, the tone/length of each section, whether new entries go at the top
-   or bottom, and how entries are dated/titled. If the doc has **tabs**, note
-   which tab holds the dated weekly entries (others are often pinned notes or
-   archives) -- §4.2 writes only there.
+3. Read the **whole doc** -- every entry back to the first, and every tab --
+   not just the latest few. The most recent 1-2 entries set the current
+   **format**: section labels (verbatim), their order, bullet vs numbered
+   convention and nesting, the tone/length of each section, whether new entries
+   go at the top or bottom, and how entries are dated/titled. The full history
+   sets the **content bar**: what kinds of topics the user raises with their
+   manager, how they phrase status lines, and how they have laid out planning
+   sections before (an older "overview of projects" or "next weeks" block is
+   the model for a planning section the current format adds). If the doc has
+   **tabs**, note which tab holds the dated weekly entries (others are often
+   pinned notes, project lists, or archives that also inform the content) --
+   §4.2 writes only there.
 4. If the doc can't be read but `state.one_on_one.format_notes` is set, use that
    as the format spec.
 
 Do not impose a structure -- mirror theirs exactly. Formats are personal.
+
+#### 2.6.1 Learn from what the user kept
+
+Prep drafts; the user trims. The trimmed entry in the 1:1 doc is the real
+signal for what the user keeps, so each run learns from it **before** drafting.
+Run this when a previous Valor draft exists -- in `staging` mode that is the
+newest entry in the staging doc; otherwise the §4.1 text from the last run is
+not stored, so skip silently.
+
+1. **Pair the drafts.** Pair every staging-doc entry with the entry for the
+   same 1:1 date in the 1:1 doc (the doc of record, read in §2.6), not only last
+   week's -- one week is too little evidence. When `edit_lessons` already holds
+   rules, the newest pair is the one that can change them, but re-check the
+   rules against all pairs. A draft with no matching entry (1:1 skipped, or not
+   copied over yet) is skipped; say so in one line in the report.
+2. **Diff by meaning, section by section.** Sort every draft line into: **kept**
+   (as is), **rewritten** (note how: shortened, tail clause or status
+   parenthetical removed, moved to another section or sub-heading), or **cut**;
+   and note lines the user **added** that the draft lacked. Also note
+   uncertainty markers (`[confirm]`) that were deleted rather than resolved, and
+   sections the user emptied or replaced wholesale.
+3. **Read a cut as a quality signal, not a structural one.** A line the user
+   deleted means *that content* was wrong, badly written, or not worth the
+   manager's time. It does **not** mean the section should be left empty, that
+   a kind of line is unwanted, or that the user wants to write the section
+   themselves. Work out *what was wrong* by comparing with lines the user kept
+   or wrote in that section (their own lines are the model): too long, internal
+   process instead of outcome, jargon, a topic the user could resolve alone. If
+   the diff alone doesn't show why, **ask the user once in chat** rather than
+   guessing, and don't store a rule until you know.
+4. **Turn the diff into rules, not content.** Write short, general rules about
+   *what makes a line right* -- e.g. "Discussion topics only for items that
+   need the manager's judgment (priority or timeline trade-offs, direction),
+   never self-serve chases", "status lines: one outcome per line in the user's
+   plain words, no process detail", "drop trailing status parentheticals",
+   "PR lines in the doc's format are kept as drafted". Never store entry text,
+   names, or ticket/PR ids in a rule -- rules are about shape. A pattern seen
+   once is tentative; keep it when it repeats, and drop a stored rule the
+   latest diff or the user contradicts.
+5. **Store the merged list** (at most ~10 rules, newest evidence wins) by
+   rewriting `one_on_one.edit_lessons`, carrying the other `one_on_one` fields
+   over unchanged:
+   ```bash
+   python3 ~/.valor/evidence_cli.py state-set one_on_one '{"doc":"<unchanged>","format_notes":"<unchanged>","write_mode":"<unchanged>","staging_doc":"<unchanged>","edit_lessons":["...","..."]}'
+   ```
+6. **Report one line** on what the diff taught ("Learned: status lines were too
+   long again; wrote them as one outcome each"), or that nothing changed.
+
+Then draft (§4.1) with `edit_lessons` applied. They **override the generic
+drafting defaults** below wherever the two conflict. Keep drafting every section
+the doc has; the lessons change *how* each is written, not *whether*. Only when
+nothing meets a section's bar (e.g. no topic needs the manager this week) leave
+it light, as the user's own entries do, and say why in chat.
 
 **While the doc is open, capture this week's goals** (silently — don't ask). Extract
 the short list of what the user said they're driving this week (by meaning; format
@@ -220,6 +279,8 @@ must reformat afterward.
   of the entry — test counts, row/record counts, step-by-step fixes, per-person
   support lists; that is evidence, and it belongs in §4.3, not in the doc. If
   the user would have to cherry-pick lines, the draft is too long.
+- **Apply `edit_lessons` (§2.6.1)** before any default in this list: a learned
+  rule about what the user keeps or cuts wins over the generic guidance here.
 - **Concrete and honest:** reference specific PRs/tickets; keep the user's
   voice. The user reviews before pasting — do not fabricate; if a section has
   nothing real, leave it light/empty as their doc does.

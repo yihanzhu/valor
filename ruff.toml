@@ -1,0 +1,5 @@
+# Explicit lint rule set. Without this, ruff uses its built-in defaults, which
+# change between releases and made every ruff bump fail on rules nobody chose.
+# Changing this list is a deliberate lint-policy change, not a dependency bump.
+[lint]
+select = ["E4", "E7", "E9", "F"]

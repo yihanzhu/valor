@@ -1920,6 +1920,7 @@ def test_migrate_state_in_memory_adds_v7_one_on_one_fields():
     migrated = _migrate_state_in_memory({"current_level": "L3"})
     assert migrated["one_on_one"] == {
         "doc": "", "format_notes": "", "write_mode": "off", "staging_doc": "",
+        "edit_lessons": [],
     }
     assert migrated["state_schema_version"] == STATE_SCHEMA_VERSION
 
@@ -1942,8 +1943,24 @@ def test_migrate_state_in_memory_adds_v20_write_mode_preserving_doc():
         "format_notes": "dated H2s",
         "write_mode": "off",
         "staging_doc": "",
+        "edit_lessons": [],
     }
     assert migrated["state_schema_version"] == STATE_SCHEMA_VERSION
+
+
+def test_migrate_state_in_memory_adds_v22_edit_lessons_preserving_existing():
+    state = {
+        "state_schema_version": 21,
+        "one_on_one": {"doc": "d", "format_notes": "", "write_mode": "staging",
+                       "staging_doc": "s"},
+    }
+    assert _migrate_state_in_memory(state)["one_on_one"]["edit_lessons"] == []
+    kept = {"one_on_one": {"doc": "d", "edit_lessons": ["leave the goals section to the user"]}}
+    assert _migrate_state_in_memory(kept)["one_on_one"]["edit_lessons"] == [
+        "leave the goals section to the user"
+    ]
+    broken = {"one_on_one": {"doc": "d", "edit_lessons": "not a list"}}
+    assert _migrate_state_in_memory(broken)["one_on_one"]["edit_lessons"] == []
 
 
 def test_migrate_state_in_memory_preserves_valid_write_modes():
@@ -2010,15 +2027,15 @@ def test_migrate_state_in_memory_adds_v17_prioritization_fields():
 
 def test_migrate_state_in_memory_preserves_prioritization():
     state = {
-        "prioritization": {"week_goals": ["ship the write pipeline to prod"], "week_start": "2026-06-08"},
-        "standing_rules": ["READ pipeline waits until WRITE is in prod"],
+        "prioritization": {"week_goals": ["ship the export job"], "week_start": "2026-06-08"},
+        "standing_rules": ["Task B waits until task A ships"],
     }
     migrated = _migrate_state_in_memory(state)
-    assert migrated["prioritization"]["week_goals"] == ["ship the write pipeline to prod"]
+    assert migrated["prioritization"]["week_goals"] == ["ship the export job"]
     assert migrated["prioritization"]["week_start"] == "2026-06-08"
     assert migrated["prioritization"]["goals_source"] == ""  # missing sub-key filled
     assert migrated["prioritization"]["completed_goals"] == []  # v18 missing sub-key filled
-    assert migrated["standing_rules"] == ["READ pipeline waits until WRITE is in prod"]
+    assert migrated["standing_rules"] == ["Task B waits until task A ships"]
 
 
 def test_migrate_state_in_memory_repairs_non_list_prioritization():
@@ -2341,20 +2358,20 @@ def test_context_includes_prioritization_block(cli_db, capsys, monkeypatch):
     _mock_now_monday(monkeypatch)
     (valor_home / "state.json").write_text(json.dumps({
         "prioritization": {
-            "week_goals": ["ship the write pipeline to prod"],
+            "week_goals": ["ship the export job"],
             "week_start": "2026-06-08",  # this Monday -> fresh
             "goals_source": "one_on_one_doc",
         },
-        "standing_rules": ["READ pipeline waits until WRITE is in prod"],
+        "standing_rules": ["Task B waits until task A ships"],
     }))
     cmd_context(argparse.Namespace())
     result = json.loads(capsys.readouterr().out)
-    assert result["prioritization"]["week_goals"] == ["ship the write pipeline to prod"]
+    assert result["prioritization"]["week_goals"] == ["ship the export job"]
     assert result["prioritization"]["goals_source"] == "one_on_one_doc"
     assert result["prioritization"]["completed_goals"] == []  # v18: surfaced for the briefing to read
     assert result["prioritization"]["week_start_current"] == "2026-06-08"  # authoritative Monday
     assert result["prioritization"]["week_goals_stale"] is False  # week_start == this Monday
-    assert result["standing_rules"] == ["READ pipeline waits until WRITE is in prod"]  # separate key
+    assert result["standing_rules"] == ["Task B waits until task A ships"]  # separate key
 
 
 def test_context_prioritization_stale_when_week_old_or_unset(cli_db, capsys, monkeypatch):
