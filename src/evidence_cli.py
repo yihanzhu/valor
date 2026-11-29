@@ -6,6 +6,7 @@ SQLite database, session context, and state management.
 
 Subcommands:
     context               Session-start context blob (JSON)
+    routine-done          Record that a routine ran (typed process row)
     state-set             Patch state.json key-value pairs (+N for increments)
     state-migrate         Persist pending state.json schema migrations
     framework-slice       Extract career framework for configured levels + values
@@ -55,12 +56,26 @@ ROUTINE_SLOTS = ("briefing", "wrapup", "weekly", "prep")
 # the store (and in default list/export output) but excluded from competency
 # counts, where they would otherwise swamp the real signal. Listed explicitly:
 # a `*_completed` wildcard would also drop real work like investigation_completed.
-PROCESS_ACTIVITIES = (
-    "morning_briefing_completed",
-    "wrapup_completed",
-    "weekly_reflection_completed",
-    "one_on_one_prep",
-    "performance_reflection_completed",
+# Routine rows are typed by COMMAND, not by a free string: `routine-done --slot X`
+# writes the row with the activity below, so a new or misspelled completion string
+# can never be counted as competency evidence. A new routine adds a slot here.
+ROUTINE_ACTIVITIES = {
+    "briefing": "morning_briefing_completed",
+    "wrapup": "wrapup_completed",
+    "weekly": "weekly_reflection_completed",
+    "prep": "one_on_one_prep",
+    "reflection": "performance_reflection_completed",
+}
+PROCESS_ACTIVITIES = tuple(ROUTINE_ACTIVITIES.values())
+# Every other activity string the shipped commands and rules write with `add`.
+# Substantive work: counted in competency stats. The docs test pins every literal
+# `--activity` value in commands/ and rules/ to this set or to a routine slot.
+AMBIENT_ACTIVITIES = (
+    "code_written", "code_debugged", "investigation_completed",
+    "documentation_updated", "cross_team_communication", "design_decision_made",
+    "production_issue_resolved", "knowledge_shared", "process_improvement",
+    "task_identified", "pr_review_own_scope", "pr_review_cross_team",
+    "pr_review_console", "design_doc_written", "meeting_notes",
 )
 _PROCESS_PLACEHOLDERS = ",".join("?" * len(PROCESS_ACTIVITIES))
 
@@ -294,8 +309,32 @@ def validate_add_args(args: argparse.Namespace) -> None:
         raise ValueError(f"invalid role '{role}' (choose from: {valid})")
 
 
+def cmd_routine_done(args: argparse.Namespace) -> None:
+    """Record that a Valor routine ran (briefing, wrap-up, ...). The row is typed
+    by the slot, so it is always a process row and never competency evidence."""
+    if args.slot not in ROUTINE_ACTIVITIES:
+        raise ValueError(f"invalid slot '{args.slot}' (choose from: {', '.join(ROUTINE_ACTIVITIES)})")
+    cmd_add(argparse.Namespace(
+        activity=ROUTINE_ACTIVITIES[args.slot],
+        competency=args.competency,
+        statement=args.statement,
+        agent=args.agent or f"valor-{args.slot}",
+        date=args.date,
+        metadata=args.metadata,
+        status=None, role=None, value=None, ai_tier=None,
+        _from_routine_done=True,
+    ))
+
+
 def cmd_add(args: argparse.Namespace) -> None:
     validate_add_args(args)
+    if not getattr(args, "_from_routine_done", False):
+        if args.activity in PROCESS_ACTIVITIES:
+            print(f"[valor] '{args.activity}' logs a routine run: use "
+                  f"`routine-done --slot <slot>` instead of `add --activity`.", file=sys.stderr)
+        elif args.activity not in AMBIENT_ACTIVITIES:
+            print(f"[valor] note: '{args.activity}' is not a known activity. It counts as "
+                  f"work done; if it logs a routine run, use `routine-done --slot`.", file=sys.stderr)
     conn = get_conn()
     ensure_schema(conn)
     now = datetime.now(timezone.utc)
@@ -1601,6 +1640,14 @@ def main() -> None:
                        help="Optional AI-adoption tier signal (free text; "
                             "from your career_framework.md, if it defines tiers)")
 
+    p_routine = sub.add_parser("routine-done", help="Record that a Valor routine ran (process row)")
+    p_routine.add_argument("--slot", required=True, choices=tuple(ROUTINE_ACTIVITIES))
+    p_routine.add_argument("--competency", required=True, type=parse_competency)
+    p_routine.add_argument("--statement", required=True)
+    p_routine.add_argument("--agent", default=None)
+    p_routine.add_argument("--date", default=None, type=parse_ymd_date)
+    p_routine.add_argument("--metadata", type=json.loads, default=None)
+
     p_list = sub.add_parser("list", help="List evidence entries")
     p_list.add_argument("--days", type=int, default=None,
                         help="Show entries from the last N days")
@@ -1686,6 +1733,7 @@ def main() -> None:
     args = parser.parse_args()
     commands = {
         "add": cmd_add,
+        "routine-done": cmd_routine_done,
         "list": cmd_list,
         "search": cmd_search,
         "export": cmd_export,

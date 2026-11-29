@@ -845,8 +845,7 @@ from the briefing content.
 
 **Template:**
 ```bash
-python3 ~/.valor/evidence_cli.py add \
-    --activity morning_briefing_completed \
+python3 ~/.valor/evidence_cli.py routine-done --slot briefing \
     --competency autonomy_scope \
     --statement "Prioritized: [top 2-3 items from Priorities]. Key items: [N] tickets, [M] PRs, [P] meetings." \
     --agent valor-morning-briefing

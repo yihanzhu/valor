@@ -68,6 +68,7 @@ let the user fix it.
 | `setup-status` | Check what setup steps are complete (framework, levels, integrations) |
 | `framework-validate` | Validate career_framework.md structure: headings, competencies, level matches |
 | `add` | Record evidence (`--activity`, `--competency`, `--statement`, `--agent`, `--date`, `--metadata`) |
+| `routine-done` | Record that a routine ran (`--slot briefing\|wrapup\|weekly\|prep\|reflection`, `--competency`, `--statement`); a process row, never counted as competency evidence |
 | `list` | List entries (`--days`, `--from`, `--to`, `--competency`, `--activity`, `--limit`; default 50, `0` = all) |
 | `search` | Full-text search on statements (`query`, `--limit`) |
 | `export` | Export entries (`--format json/markdown`, `--days`, `--from`, `--to`, `--competency`, `--exclude-process`) |

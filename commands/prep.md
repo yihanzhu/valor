@@ -443,8 +443,7 @@ Narrative
 After generating the prep document:
 
 ```bash
-python3 ~/.valor/evidence_cli.py add \
-  --activity one_on_one_prep \
+python3 ~/.valor/evidence_cli.py routine-done --slot prep \
   --competency leadership \
   --statement "1:1 prep: [period]. Highlights: [top item]. Strengths: [strongest competency]. Gaps: [weakest]. Ask: [suggested ask]." \
   --agent valor-prep
