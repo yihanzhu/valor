@@ -186,3 +186,46 @@ def test_ci_mode_redacts_the_banned_path(tmp_path):
     assert r.returncode == 1
     assert "acmeterm" not in r.stderr
     assert "<tracked path>" in r.stderr
+
+
+def test_every_finding_from_a_matching_path_hides_the_path(tmp_path):
+    _repo_with_path(tmp_path, "acmeterm.md")
+    (tmp_path / "acmeterm.md").write_text("mentions acmeterm inside\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    r = _run_in(tmp_path, "ci")
+    assert r.returncode == 1 and "acmeterm" not in r.stderr
+    assert r.stderr.count("<tracked path>") >= 2
+
+
+def test_ignore_marker_in_a_path_does_not_hide_a_path_finding(tmp_path):
+    _repo_with_path(tmp_path, "hygiene:ignore-acmeterm/x.md")
+    assert _run_in(tmp_path, "tree").returncode == 1
+
+
+def test_path_with_spaces_and_non_ascii_is_scanned_exactly(tmp_path):
+    _repo_with_path(tmp_path, "dir one/café acmeterm.md")
+    assert _run_in(tmp_path, "tree").returncode == 1
+
+
+def test_git_failure_is_a_setup_error_not_a_pass(tmp_path):
+    env = {**os.environ, "HYGIENE_DENYLIST": r"\bacmeterm\b", "GIT_DIR": str(tmp_path / "nope")}
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "ci", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert r.returncode == 2 and "OK" not in r.stdout
+
+
+def test_denylist_exemption_is_the_exact_file_only(tmp_path):
+    _repo_with_path(tmp_path, ".hygiene/denylist.local-acmeterm")
+    assert _run_in(tmp_path, "tree").returncode == 1
+
+
+def test_invalid_denylist_entry_is_not_echoed(tmp_path):
+    env = {**os.environ, "HYGIENE_DENYLIST": "secretterm(["}
+    _repo_with_path(tmp_path, "a.md")
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", "ci", "--denylist", str(tmp_path / "none")],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+    assert "secretterm" not in r.stderr

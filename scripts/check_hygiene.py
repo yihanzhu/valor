@@ -57,7 +57,22 @@ SAFE_EMAIL_DOMAINS = (
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 # Paths never scanned (the denylist itself is git-ignored, but be defensive).
-SKIP_PREFIXES = (".git/", ".hygiene/denylist.local")
+SKIP_PREFIXES = (".git/",)
+SKIP_EXACT = (".hygiene/denylist.local",)
+
+
+def _skipped(path: str) -> bool:
+    return path in SKIP_EXACT or any(path.startswith(pre) for pre in SKIP_PREFIXES)
+
+
+def tracked_paths() -> list[str]:
+    """Tracked paths from the index, NUL-separated so names with spaces or
+    non-ASCII characters are read exactly. A git failure is a setup error."""
+    r = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=False)
+    if r.returncode != 0:
+        print("hygiene: cannot list tracked files (git ls-files failed)", file=sys.stderr)
+        sys.exit(2)
+    return [os.fsdecode(p) for p in r.stdout.split(b"\0") if p]
 
 
 def run(args: list[str]) -> str:
@@ -75,14 +90,15 @@ def load_exact_patterns(denylist_path: str) -> list[re.Pattern]:
         # and splitting on them would turn comment fragments into live patterns.
         raw += env.splitlines()
     patterns: list[re.Pattern] = []
-    for line in raw:
+    for n, line in enumerate(raw, 1):
         term = line.strip()
         if not term or term.startswith("#"):
             continue
         try:
             patterns.append(re.compile(term, re.IGNORECASE))
         except re.error as exc:
-            print(f"warning: skipping invalid denylist pattern {term!r}: {exc}", file=sys.stderr)
+            # Never echo the entry: in CI it would print a secret term.
+            print(f"warning: skipping invalid denylist pattern (entry {n}): {exc.msg}", file=sys.stderr)
     return patterns
 
 
@@ -91,9 +107,9 @@ def email_is_flagged(match: str) -> bool:
     return not any(domain == d or domain.endswith("." + d) for d in SAFE_EMAIL_DOMAINS)
 
 
-def scan_line(line: str, exact: list[re.Pattern]) -> list[tuple[str, str]]:
+def scan_line(line: str, exact: list[re.Pattern], honor_ignore: bool = True) -> list[tuple[str, str]]:
     """Return [(rule_label, matched_text), ...] for a single line."""
-    if IGNORE_MARKER in line:
+    if honor_ignore and IGNORE_MARKER in line:
         return []
     hits: list[tuple[str, str]] = []
     for pat in exact:
@@ -127,8 +143,8 @@ def iter_staged_added():
 
 def iter_tracked_files():
     """Yield (path, lineno, text) for every line of every tracked text file."""
-    for path in run(["git", "ls-files"]).splitlines():
-        if any(path.startswith(pre) or path == pre for pre in SKIP_PREFIXES):
+    for path in tracked_paths():
+        if _skipped(path):
             continue
         try:
             data = Path(path).read_bytes()
@@ -143,8 +159,8 @@ def iter_tracked_files():
 def iter_tracked_paths():
     """Yield (path, 0, path) for every tracked path (the index, so staged adds
     count). A banned word in a file *name* is as public as one in a file body."""
-    for path in run(["git", "ls-files"]).splitlines():
-        if any(path.startswith(pre) or path == pre for pre in SKIP_PREFIXES):
+    for path in tracked_paths():
+        if _skipped(path):
             continue
         yield path, 0, path
 
@@ -194,14 +210,14 @@ def main() -> int:
             for label, hit in scan_line(text, exact):
                 findings.append((path, ln, label, hit))
         for path, ln, text in iter_tracked_paths():
-            for label, hit in scan_line(text, exact):
+            for label, hit in scan_line(text, exact, honor_ignore=False):
                 findings.append((path, ln, "path:" + label, hit))
     else:  # ci / tree
         for path, ln, text in iter_tracked_files():
             for label, hit in scan_line(text, exact):
                 findings.append((path, ln, label, hit))
         for path, ln, text in iter_tracked_paths():
-            for label, hit in scan_line(text, exact):
+            for label, hit in scan_line(text, exact, honor_ignore=False):
                 findings.append((path, ln, "path:" + label, hit))
 
     if not findings:
@@ -212,9 +228,11 @@ def main() -> int:
         return 0
 
     print(f"\nhygiene: BLOCKED — {len(findings)} potential company-info leak(s):\n", file=sys.stderr)
+    # A path that matched must not be printed by ANY finding from that file.
+    matched_paths = {src for src, _, label, _ in findings if label.startswith("path:")}
     for source, ln, label, hit in findings:
         shown = redact(hit) if redact_out else hit
-        if redact_out and label.startswith("path:"):
+        if redact_out and source in matched_paths:
             source = "<tracked path>"  # the path itself contains the matched text
         print(f"  {source}:{ln}  [{label}]  {shown}", file=sys.stderr)
     print(
