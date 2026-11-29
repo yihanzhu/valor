@@ -202,61 +202,109 @@ def test_upgrade_notice_for_two_recorded_hosts_runs_each(upgrade_checkout, home)
 RULE_FILES = [("claude-code", ".claude/CLAUDE.md"), ("codex", ".codex/AGENTS.md")]
 
 
+def _seed(home, rel, content):
+    f = home / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(content if isinstance(content, bytes) else content.encode())
+    return f
+
+
 @pytest.mark.parametrize("target,rel", RULE_FILES)
 @pytest.mark.parametrize("content", [
     f"user rule\n{MARK_S}\nuser later\n{MARK_S}\ngenerated\n{MARK_E}\n",  # BEGIN, BEGIN, END
     f"{MARK_S}\nold\n{MARK_E}\nmine\n{MARK_S}\ntheirs, no end\n",         # good block, then a lone BEGIN
-    f"Example: {MARK_S} user rule {MARK_E}\nkeep me\n",                     # markers inside prose
 ])
-def test_malformed_or_inline_markers_never_lose_user_lines(home, target, rel, content):
-    f = home / rel
-    f.parent.mkdir(parents=True)
-    f.write_bytes(content.encode())
+def test_malformed_markers_stop_the_install_and_leave_the_file_byte_identical(home, target, rel, content):
+    f = _seed(home, rel, content)
     r = sh(["--target", target], home)
+    assert r.returncode != 0
+    assert f.read_text() == content
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+@pytest.mark.parametrize("content", [
+    f"Example: {MARK_S} then my-rule-one then {MARK_E}\nmy-rule-two\n",     # markers inside prose
+    f"    {MARK_S}\n    my-rule-one\n    {MARK_E}\nmy-rule-two\n",          # indented Markdown example
+])
+def test_markers_that_are_not_whole_lines_are_the_users_text(home, target, rel, content):
+    f = _seed(home, rel, content)
+    assert sh(["--target", target], home).returncode == 0
     text = f.read_text()
-    if r.returncode != 0:
-        assert text == content
-    else:
-        # Inline markers are not markers: the user's prose must survive.
-        assert "keep me" in text or "user rule" in text or "mine" in text
+    assert text.startswith(content)
+    assert text.count("my-rule-one") == 1 and text.count("my-rule-two") == 1
+    assert sh(["--target", target, "--check"], home).returncode == 0
+    assert sh(["--target", target], home).returncode == 0
+    assert f.read_text() == text
 
 
 @pytest.mark.parametrize("target,rel", RULE_FILES)
 def test_two_complete_blocks_are_both_replaced(home, target, rel):
-    f = home / rel
-    f.parent.mkdir(parents=True)
-    f.write_text(f"a\n{MARK_S}\nold1\n{MARK_E}\nb\n{MARK_S}\nold2\n{MARK_E}\nc\n")
+    f = _seed(home, rel, f"alpha-line\n{MARK_S}\nold1\n{MARK_E}\nbeta-line\n{MARK_S}\nold2\n{MARK_E}\ngamma-line\n")
     assert sh(["--target", target], home).returncode == 0
     t = f.read_text()
-    assert "old1" not in t and "old2" not in t and t.count(MARK_S) == 1
-    assert all(x in t for x in "abc")
+    assert "old1" not in t and "old2" not in t
+    assert t.count(MARK_S) == 1 and t.count(MARK_E) == 1
+    assert all(x in t for x in ("alpha-line", "beta-line", "gamma-line"))
 
 
-def test_crlf_and_no_trailing_newline_survive(home):
-    f = home / ".codex" / "AGENTS.md"
-    f.parent.mkdir(parents=True)
-    f.write_bytes(f"mine\r\n{MARK_S}\r\nstale-body\r\n{MARK_E}\r\nlast line no newline".encode())
+def test_crlf_and_no_trailing_newline_survive_and_reinstall_is_stable(home):
+    f = _seed(home, ".codex/AGENTS.md", f"mine\r\n{MARK_S}\r\nstale-body\r\n{MARK_E}\r\nlast line no newline")
     assert sh(["--target", "codex"], home).returncode == 0
-    t = f.read_bytes().decode()
+    first = f.read_bytes()
+    t = first.decode()
     assert "mine\r\n" in t and "last line no newline" in t and "stale-body" not in t
+    assert sh(["--target", "codex"], home).returncode == 0
+    assert f.read_bytes() == first
+
+
+def test_a_file_without_a_final_newline_gets_one_separator_only(home):
+    f = _seed(home, ".claude/CLAUDE.md", "mine")
+    assert sh(["--target", "claude-code"], home).returncode == 0
+    first = f.read_bytes()
+    assert first.startswith(b"mine\n\n" + MARK_S.encode())
+    assert sh(["--target", "claude-code"], home).returncode == 0
+    assert f.read_bytes() == first
+
+
+@pytest.mark.parametrize("target,rel", RULE_FILES)
+def test_a_symlinked_rule_file_stays_a_symlink_and_keeps_its_mode(home, tmp_path, target, rel):
+    real = tmp_path / "dotfiles" / "rules.md"
+    real.parent.mkdir()
+    real.write_text("my-rule\n")
+    real.chmod(0o644)
+    link = home / rel
+    link.parent.mkdir(parents=True)
+    link.symlink_to(real)
+    assert sh(["--target", target], home).returncode == 0
+    assert link.is_symlink()
+    assert "my-rule" in real.read_text() and MARK_S in real.read_text()
+    assert (real.stat().st_mode & 0o777) == 0o644
+    assert sh(["--target", target], home).returncode == 0
+    assert real.read_text().count(MARK_S) == 1
 
 
 def test_target_all_with_a_malformed_file_installs_nothing(home):
-    f = home / ".codex" / "AGENTS.md"
-    f.parent.mkdir(parents=True)
     original = f"mine\n{MARK_S}\nno end\n"
-    f.write_text(original)
+    f = _seed(home, ".codex/AGENTS.md", original)
     r = sh([], home)
     assert r.returncode != 0
     assert f.read_text() == original
     assert not (home / ".valor").exists() and not (home / ".claude").exists()
 
 
-def test_installed_targets_registry_survives_a_missing_final_newline(home):
+def test_installed_targets_registry_survives_odd_content(home):
     (home / ".valor").mkdir()
-    (home / ".valor" / "installed_targets").write_text("codex")
+    (home / ".valor" / "installed_targets").write_bytes(b"codex\n\xff\n")
     assert sh(["--target", "cursor"], home).returncode == 0
     assert (home / ".valor" / "installed_targets").read_text().split() == ["codex", "cursor"]
+    (home / ".valor" / "installed_targets").write_text("claude-code")  # no final newline
+    assert sh(["--target", "cursor"], home).returncode == 0
+    assert (home / ".valor" / "installed_targets").read_text().split() == ["claude-code", "cursor"]
+
+
+def test_upgrade_never_prints_an_unknown_target(upgrade_checkout, home):
+    r = sh(["--upgrade", "--target", "oops"], home, script=upgrade_checkout / "install.sh")
+    assert "--target oops" not in r.stdout
 
 
 def test_update_command_survives_a_shell_roundtrip_with_dollar_signs(upgrade_checkout, home, tmp_path):

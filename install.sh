@@ -151,8 +151,9 @@ CHECK_ONLY=false
 prescan=("$@")
 for ((i = 0; i + 1 < ${#prescan[@]}; i++)); do
     if [ "${prescan[$i]}" = "--target" ]; then
-        TARGET="${prescan[$((i + 1))]}"
-        TARGET_SET=true
+        case "${prescan[$((i + 1))]}" in
+            claude-code|codex|cursor|all) TARGET="${prescan[$((i + 1))]}"; TARGET_SET=true ;;
+        esac
     fi
 done
 
@@ -382,14 +383,7 @@ check_drift() {
         if [ ! -f "$rule_dest" ]; then
             echo "[MISSING] $rule_dest"
             drift_count=$((drift_count + 1))
-        elif grep -q "$marker_start" "$rule_dest" 2>/dev/null; then
-            local tmp_extracted
-            tmp_extracted=$(mktemp)
-            sed -n "/$marker_start/,/$marker_end/{
-                /$marker_start/d
-                /$marker_end/d
-                p
-            }" "$rule_dest" > "$tmp_extracted"
+        elif local tmp_extracted && tmp_extracted=$(mktemp) && valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; then
             if ! diff -q "$RULE_SOURCE" "$tmp_extracted" > /dev/null 2>&1; then
                 echo "[DRIFT]   $rule_dest (valor section)"
                 drift_count=$((drift_count + 1))
@@ -398,6 +392,7 @@ check_drift() {
             fi
             rm -f "$tmp_extracted"
         else
+            rm -f "${tmp_extracted:-}"
             echo "[MISSING] $rule_dest (no valor section)"
             drift_count=$((drift_count + 1))
         fi
@@ -408,14 +403,7 @@ check_drift() {
         if [ ! -f "$rule_dest" ]; then
             echo "[MISSING] $rule_dest"
             drift_count=$((drift_count + 1))
-        elif grep -q "$marker_start" "$rule_dest" 2>/dev/null; then
-            local tmp_extracted
-            tmp_extracted=$(mktemp)
-            sed -n "/$marker_start/,/$marker_end/{
-                /$marker_start/d
-                /$marker_end/d
-                p
-            }" "$rule_dest" > "$tmp_extracted"
+        elif local tmp_extracted && tmp_extracted=$(mktemp) && valor_block extract "$rule_dest" > "$tmp_extracted" 2>/dev/null; then
             local tmp_expected
             tmp_expected=$(mktemp)
             generate_codex_rule_content "$RULE_SOURCE" > "$tmp_expected"
@@ -427,6 +415,7 @@ check_drift() {
             fi
             rm -f "$tmp_extracted" "$tmp_expected"
         else
+            rm -f "${tmp_extracted:-}"
             echo "[MISSING] $rule_dest (no valor section)"
             drift_count=$((drift_count + 1))
         fi
@@ -717,9 +706,12 @@ path, new = sys.argv[1:3]
 valid = {"claude-code", "codex", "cursor"}
 have = set()
 try:
-    have = {l.strip() for l in open(path)} & valid
-except OSError:
+    have = {l.strip() for l in open(path, encoding="utf-8", errors="ignore")} & valid
+except FileNotFoundError:
     pass
+except OSError as exc:  # unreadable: do not overwrite what we cannot read
+    sys.stderr.write("  [WARN] cannot read %s (%s); installed-target record not updated\n" % (path, exc))
+    sys.exit(0)
 have.add(new)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
 with os.fdopen(fd, "w") as f:
@@ -734,20 +726,27 @@ PYEOF
 # deleting from BEGIN to the end of the file would destroy the user's own lines.
 VALOR_MARK_S="# --- BEGIN VALOR ---"
 VALOR_MARK_E="# --- END VALOR ---"
-# mode "check" only validates; mode "strip" validates, then rewrites atomically.
+# mode "check" only validates; "extract" prints the first block body; "strip"
+# validates, then rewrites the file in place.
 valor_block() {
     local mode="$1" file="$2"
     [ -f "$file" ] || return 0
     python3 - "$mode" "$file" "$VALOR_MARK_S" "$VALOR_MARK_E" <<'PYEOF'
-import os, sys, tempfile
+import sys
 mode, path, begin, end = sys.argv[1:5]
+begin, end = begin.encode(), end.encode()
 with open(path, "rb") as f:
     raw = f.read()
-lines = raw.decode("utf-8", errors="surrogateescape").splitlines(keepends=True)
+# Split on LF only, keep line endings; a marker is a line that is EXACTLY the
+# marker (CR allowed): indented or inline text is the user's own content.
+lines = raw.split(b"\n")
+tail_nl = raw.endswith(b"\n")
+if tail_nl:
+    lines.pop()
 def kind(line):
-    t = line.strip()
+    t = line[:-1] if line.endswith(b"\r") else line
     return "B" if t == begin else ("E" if t == end else "")
-out, i, bad = [], 0, False
+out, body, i, bad, first = [], None, 0, False, True
 while i < len(lines):
     if kind(lines[i]) == "B":
         j = i + 1
@@ -756,24 +755,31 @@ while i < len(lines):
         if j >= len(lines) or kind(lines[j]) != "E":
             bad = True
             break
-        if out and out[-1].strip() == "":
-            out.pop()  # the blank line the installer added before the block
+        if first:
+            body = lines[i + 1:j]
+            first = False
+        if out and out[-1] == b"":
+            out.pop()  # the one empty line the installer adds before the block
         i = j + 1
     else:
         out.append(lines[i])
         i += 1
-if bad:
-    sys.stderr.write(
-        "  [STOP] %s has a '%s' line with no '%s' line after it.\n"
-        "         Left the file unchanged. Add the END line (or remove the BEGIN line), then re-run.\n"
-        % (path, begin, end))
+if bad or (mode == "extract" and body is None):
+    if mode != "extract":
+        sys.stderr.write(
+            "  [STOP] %s has a '%s' line with no '%s' line after it.\n"
+            "         Left the file unchanged. Add the END line (or remove the BEGIN line), then re-run.\n"
+            % (path, begin.decode(), end.decode()))
     sys.exit(1)
-if mode == "strip":
-    data = "".join(out).encode("utf-8", errors="surrogateescape")
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+if mode == "extract":
+    sys.stdout.buffer.write(b"".join(l + b"\n" for l in body))
+elif mode == "strip":
+    data = b"\n".join(out) + (b"\n" if out else b"")
+    if data != raw:
+        with open(path, "r+b") as f:  # in place: keeps a symlink and the file mode
+            f.seek(0)
+            f.write(data)
+            f.truncate()
 PYEOF
 }
 
