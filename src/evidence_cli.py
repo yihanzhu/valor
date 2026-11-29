@@ -38,6 +38,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -894,7 +895,15 @@ def _migrate_state_in_memory(state: dict) -> dict:
     versions, and normalises the safety switches. Never overwrites a valid
     user-set value. Idempotent -- safe to call on already-migrated state.
     """
+    # A section that is present but not an object (e.g. "planning": false) is
+    # being replaced by the defaults; its safety switches must then take the SAFE
+    # value, not the fresh-install default.
+    broken = {sec for (sec, _k) in _BOOLEAN_SWITCHES
+              if sec in state and not isinstance(state[sec], dict)}
     _fill_defaults(state, DEFAULT_STATE, atomic=_ATOMIC_DICTS)
+    for (section, key), safe in _BOOLEAN_SWITCHES.items():
+        if section in broken:
+            state[section][key] = safe
     for section, keys in _RETIRED_KEYS.items():
         for k in keys:
             state[section].pop(k, None)
@@ -922,7 +931,17 @@ def _quarantine_corrupt_state(state_path: Path) -> None:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = state_path.with_name(f"{state_path.name}.corrupt-{stamp}")
     try:
-        state_path.replace(backup)
+        # Under the lock, and only if the file is STILL corrupt: a writer may have
+        # repaired it since this reader saw the bad bytes.
+        with _state_lock():
+            try:
+                json.loads(state_path.read_text())
+                return
+            except OSError:
+                return
+            except ValueError:
+                pass
+            state_path.replace(backup)
         print(
             f"[valor] state.json was unreadable (corrupt JSON); quarantined to "
             f"{backup.name} and starting from a fresh default.",
@@ -967,10 +986,23 @@ def _on_disk_state_version(state_path: Path) -> int | None:
     return version if isinstance(version, int) else 0
 
 
+_lock_depth = threading.local()
+
+
 @contextlib.contextmanager
 def _state_lock():
     """Exclusive lock around a state.json read-modify-write, so two sessions
-    cannot lose each other's changes. No-op where fcntl is unavailable."""
+    cannot lose each other's changes. Re-entrant within a thread. Where fcntl is
+    unavailable (native Windows) it is a no-op: concurrent writers there can
+    still lose an update, though each write itself stays atomic."""
+    depth = getattr(_lock_depth, "n", 0)
+    if depth:
+        _lock_depth.n = depth + 1
+        try:
+            yield
+        finally:
+            _lock_depth.n -= 1
+        return
     try:
         import fcntl
     except ImportError:
@@ -979,9 +1011,11 @@ def _state_lock():
     VALOR_HOME.mkdir(parents=True, exist_ok=True)
     with open(VALOR_HOME / ".state.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        _lock_depth.n = 1
         try:
             yield
         finally:
+            _lock_depth.n = 0
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
@@ -1059,7 +1093,7 @@ def cmd_state_migrate(args: argparse.Namespace) -> None:
 
     def mutate(state: dict) -> None:
         if detected is not None and not _raw_integrations_present:
-            state["integrations"].update(detected)
+            state["integrations"] = {**DEFAULT_STATE["integrations"], **detected}
         if getattr(args, "installed_version", None):
             state["installed_version"] = args.installed_version
             state["installed_at"] = datetime.now().isoformat(timespec="seconds")
@@ -1375,14 +1409,23 @@ def cmd_state_set(args: argparse.Namespace) -> None:
             path = key.split(".")
             parent = state
             for part in path[:-1]:
-                if not isinstance(parent.get(part), dict):
+                if part not in parent:
                     parent[part] = {}
+                elif not isinstance(parent[part], dict):
+                    print(f"Error: state-set {key}: '{part}' is a "
+                          f"{_type_name(parent[part])}, not an object", file=sys.stderr)
+                    sys.exit(1)
                 parent = parent[part]
             leaf = path[-1]
             found, default = _default_at(path)
             if val.startswith("+") or (val.startswith("-") and len(val) > 1):
                 try:
                     delta = int(val)
+                    if found and (default is None or isinstance(default, bool)
+                                  or not isinstance(default, (int, float))):
+                        print(f"Error: state-set {key} is a {_type_name(default)}; "
+                              f"{val} only increments numbers", file=sys.stderr)
+                        sys.exit(1)
                     existing = parent.get(leaf, 0)
                     if isinstance(existing, bool) or not isinstance(existing, (int, float)):
                         print(f"Warning: '{key}' is {type(existing).__name__}, not numeric. "
@@ -1396,6 +1439,8 @@ def cmd_state_set(args: argparse.Namespace) -> None:
                 value = json.loads(val)
             except (json.JSONDecodeError, ValueError):
                 value = val
+            if found and isinstance(default, str) and not isinstance(value, str):
+                value = val  # a text field keeps what was typed ("4" stays "4", not 4)
             if found:
                 try:
                     _check_type(default, value, key)

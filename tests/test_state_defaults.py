@@ -86,7 +86,7 @@ def test_migrate_is_idempotent():
 
 def test_wrong_typed_sections_fall_back_to_defaults():
     out = _migrate_state_in_memory({"planning": "x", "standing_rules": "x", "routines": []})
-    assert out["planning"] == DEFAULT_STATE["planning"]
+    assert out["planning"] == {**DEFAULT_STATE["planning"], "calendar_auto_write": False}  # fail closed
     assert out["standing_rules"] == [] and out["routines"] == {}
 
 
@@ -258,3 +258,106 @@ def test_a_real_install_creates_state_from_the_defaults(tmp_path):
     assert subprocess.run(["bash", str(REPO / "install.sh"), "--target", "codex"],
                           env=env, capture_output=True, text=True).returncode == 0
     assert json.loads((h / ".valor" / "state.json").read_text())["integrations"]["jira"] is True
+
+
+# --- review round 1 ----------------------------------------------------------
+def test_dotted_key_through_a_list_is_refused_and_the_list_survives(home):
+    run_set("standing_rules", '["keep me"]')
+    with pytest.raises(SystemExit):
+        run_set("standing_rules.0", "replacement")
+    assert state_of(home)["standing_rules"] == ["keep me"]
+
+
+@pytest.mark.parametrize("key", ["planning.calendar_auto_write", "standing_rules", "integrations.jira"])
+def test_increment_is_refused_on_non_numbers(home, key):
+    run_set("standing_rules", '["keep me"]', "planning.calendar_auto_write", "true")
+    with pytest.raises(SystemExit):
+        run_set(key, "+1")
+    s = state_of(home)
+    assert s["planning"]["calendar_auto_write"] is True and s["standing_rules"] == ["keep me"]
+
+
+def test_a_malformed_planning_section_fails_closed():
+    out = _migrate_state_in_memory({"planning": False, "verification": 0, "project_focus": []})
+    assert out["planning"]["calendar_auto_write"] is False
+    assert out["verification"]["enabled"] is True
+    assert out["project_focus"]["enabled"] is False and out["project_focus"]["auto_sync_prep"] is False
+
+
+def test_a_numeric_career_level_stays_text(home):
+    run_set("current_level", "4", "target_level", "5")
+    s = state_of(home)
+    assert s["current_level"] == "4" and s["target_level"] == "5"
+
+
+def test_an_empty_stored_integrations_object_is_seeded_completely(home):
+    (home / "state.json").write_text(json.dumps({"integrations": {}}))
+    cli.cmd_state_migrate(argparse.Namespace(integrations='{"github": true}', installed_version=None))
+    assert state_of(home)["integrations"] == {"github": True, "jira": False, "calendar": False, "news": True}
+
+
+def test_integration_flags_can_be_changed_one_at_a_time(home):
+    run_set("integrations.github", "true")
+    assert state_of(home)["integrations"] == {"github": True, "jira": False, "calendar": False, "news": True}
+
+
+def test_each_write_uses_a_different_temp_file(home, monkeypatch):
+    names = []
+    real = cli.os.replace
+    monkeypatch.setattr(cli.os, "replace", lambda src, dst: (names.append(src), real(src, dst)))
+    run_set("my_note", "a")
+    run_set("my_note", "b")
+    assert len(names) == 2 and names[0] != names[1]
+
+
+def test_quarantine_leaves_a_file_a_writer_has_already_repaired(home):
+    path = home / "state.json"
+    path.write_text("{ not json")
+    run_set("my_note", "repaired")            # reads (quarantines) then writes a good file
+    good = path.read_text()
+    cli._quarantine_corrupt_state(path)       # a late reader that saw the old bad bytes
+    assert path.read_text() == good and state_of(home)["my_note"] == "repaired"
+
+
+def test_quarantine_inside_a_locked_writer_does_not_deadlock(home):
+    (home / "state.json").write_text("{ not json")
+    done = []
+    t = threading.Thread(target=lambda: (cli.update_state(lambda s: s.update(x=1)), done.append(1)))
+    t.start()
+    t.join(10)
+    assert done, "update_state deadlocked on a corrupt file"
+    assert list(home.glob("state.json.corrupt-*"))
+
+
+def test_every_documented_state_set_call_passes_its_type_check():
+    """Run each `state-set` example found in the docs against DEFAULT_STATE types."""
+    text = ""
+    for path in [*REPO.glob("commands/*.md"), *REPO.glob("skills/**/*.md"), *REPO.glob("src/*.md")]:
+        text += path.read_text().replace("\\\n", " ") + "\n"
+    calls = re.findall(r"state-set(?: --merge)?((?: +(?:'[^']*'|\"[^\"]*\"|[^\s'\"<>\\`]+))+)", text)
+    assert len(calls) >= 10
+    import shlex
+
+    checked = 0
+    for call in calls:
+        try:
+            tokens = shlex.split(call)
+        except ValueError:
+            continue
+        tokens = [t for t in tokens if t != "--merge"]
+        for i in range(0, len(tokens) - 1, 2):
+            key, raw = tokens[i], tokens[i + 1]
+            if "<" in key or "<" in raw or "..." in raw or raw[:1] in "+-":
+                continue
+            found, default = cli._default_at(key.split("."))
+            if not found:
+                continue
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                value = raw
+            if isinstance(default, str) and not isinstance(value, str):
+                value = raw
+            cli._check_type(default, value, key)
+            checked += 1
+    assert checked >= 5

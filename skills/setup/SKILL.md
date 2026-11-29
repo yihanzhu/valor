@@ -73,14 +73,7 @@ cp "$PLUGIN_DIR/src/utilities.md" ~/.valor/utilities.md
 
 ```bash
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    python3 -c "
-import json
-from pathlib import Path
-p = Path.home() / '.valor' / 'state.json'
-state = json.loads(p.read_text())
-state['integrations']['github'] = True
-p.write_text(json.dumps(state, indent=2))
-"
+    python3 ~/.valor/evidence_cli.py state-set integrations.github true
     echo "GitHub CLI detected and authenticated."
 fi
 ```

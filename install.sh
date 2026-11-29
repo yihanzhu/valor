@@ -544,6 +544,10 @@ install_shared() {
     else
         echo "  [WARN] state.json schema migration failed; existing file left untouched:"
         printf '%s\n' "$migrate_out" | sed 's/^/        /'
+        if [ ! -f "$VALOR_HOME/state.json" ]; then
+            echo "  [ERROR] no state.json could be created, so the install cannot continue." >&2
+            exit 1
+        fi
     fi
 
     cp "$SCRIPT_DIR/src/evidence_cli.py" "$VALOR_HOME/evidence_cli.py"
