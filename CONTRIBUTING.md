@@ -50,7 +50,8 @@ neutral placeholders (`example.com`, `Alex`/`Sam`, `PROJ-42`). A scanner
    copy under Dependabot secrets) and run with `--require-denylist`, so a run
    with no terms fails rather than passing on the built-in generic rules
    (non-placeholder emails) alone. Pull requests from forks cannot read the
-   secret: a maintainer reviews them and re-runs the checks from a branch.
+   secret: a maintainer reviews them, then opens a new pull request from a reviewed
+   branch in this repository, so the checks run with the secret.
 
 If a flagged string is a legitimate placeholder/fixture, add a `hygiene:ignore`
 comment on that line. Do not bypass the hook with `--no-verify` for real terms.

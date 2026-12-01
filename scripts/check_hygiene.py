@@ -221,9 +221,9 @@ def main() -> int:
     exact = load_exact_patterns(args.denylist)
     redact_out = args.redact or args.mode == "ci"
     if args.require_denylist and not exact:
-        print("hygiene: no denylist patterns are active (the HYGIENE_DENYLIST secret is empty or "
-              "missing on this run), so a green result would only mean the generic rules passed. "
-              "Failing on purpose.", file=sys.stderr)
+        print("hygiene: no active denylist patterns (the HYGIENE_DENYLIST secret is missing, empty "
+              "or only comments on this run), so a green result would only mean the generic rules "
+              "passed. Failing on purpose.", file=sys.stderr)
         return 2
 
     findings: list[tuple[str, int, str, str]] = []  # source, lineno, label, text
