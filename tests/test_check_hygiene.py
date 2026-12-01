@@ -373,3 +373,40 @@ def test_a_pathological_pattern_is_reported_by_entry_number(tmp_path):
     _repo_with_path(tmp_path, "a.md")
     r = _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": "a{99999999999}"})
     assert r.returncode == 2 and "Traceback" not in r.stderr and "entry 1" in r.stderr
+
+
+# --- --require-denylist (C4) ---
+def test_require_denylist_fails_when_no_term_is_active(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    for mode, args in (("ci", ()), ("tree", ()), ("text", ("--input-file", "t.txt"))):
+        (tmp_path / "t.txt").write_text("clean\n")
+        r = _run_env(tmp_path, mode, {"HYGIENE_DENYLIST": ""}, ("--require-denylist", *args))
+        assert r.returncode == 2 and "Failing on purpose" in r.stderr and "OK" not in r.stdout, mode
+
+
+def test_require_denylist_passes_a_clean_run_with_terms_and_still_flags_leaks(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    ok = _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": r"\bacmeterm\b"}, ("--require-denylist",))
+    assert ok.returncode == 0 and "1 denylist pattern" in ok.stdout
+    (tmp_path / "a.md").write_text("mentions acmeterm\n")
+    bad = _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": r"\bacmeterm\b"}, ("--require-denylist",))
+    assert bad.returncode == 1
+
+
+def test_comment_only_denylist_counts_as_empty(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    r = _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": "# just a comment\n\n"}, ("--require-denylist",))
+    assert r.returncode == 2
+
+
+def test_without_the_flag_behaviour_is_unchanged(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    assert _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": ""}).returncode == 0  # local hooks still work
+
+
+def test_every_ci_scan_requires_the_denylist():
+    for wf, needle in (("tests.yml", "--mode ci"), ("tests.yml", "--mode text --input-file head_msg.txt"),
+                       ("hygiene-pr.yml", "--mode text --input-file pr_meta.txt")):
+        text = _workflow(wf)
+        line = next(ln for ln in text.splitlines() if needle in ln and "check_hygiene.py" in ln)
+        assert "--require-denylist" in line, (wf, needle)

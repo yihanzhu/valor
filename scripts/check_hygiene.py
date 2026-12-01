@@ -211,12 +211,20 @@ def main() -> int:
     ap.add_argument("--commit-msg-file", default=None)
     ap.add_argument("--input-file", default=None,
                     help="File to scan in --mode text (e.g. a PR title+body)")
+    ap.add_argument("--require-denylist", action="store_true",
+                    help="Fail (exit 2) when no denylist pattern is active, instead of passing on "
+                         "the generic rules alone (CI: the secret is missing on this run)")
     ap.add_argument("--redact", action="store_true",
                     help="Mask matched text (use for CI / public logs)")
     args = ap.parse_args()
 
     exact = load_exact_patterns(args.denylist)
     redact_out = args.redact or args.mode == "ci"
+    if args.require_denylist and not exact:
+        print("hygiene: no denylist patterns are active (the HYGIENE_DENYLIST secret is empty or "
+              "missing on this run), so a green result would only mean the generic rules passed. "
+              "Failing on purpose.", file=sys.stderr)
+        return 2
 
     findings: list[tuple[str, int, str, str]] = []  # source, lineno, label, text
 
