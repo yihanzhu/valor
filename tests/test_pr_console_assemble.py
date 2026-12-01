@@ -200,7 +200,7 @@ def test_empty_quiz_assembles(tmp_path):
 def test_diff_names_never_collide_even_on_a_case_insensitive_disk(a, b):
     na, nb = assemble.diff_filename(a), assemble.diff_filename(b)
     assert na != nb and na.lower() != nb.lower()
-    assert "/" not in na and " " not in na and na == na.lower() or "%" in na  # only %XX hex may be upper-case
+    assert "/" not in na and " " not in na
     assert not any(c.isupper() for c in re.sub(r"%[0-9A-F]{2}", "", na))
 
 
@@ -210,7 +210,8 @@ def test_a_very_long_path_gets_a_bounded_name_that_still_differs():
     assert len(a) > 200
     na, nb = assemble.diff_filename(a), assemble.diff_filename(b)
     assert len(na.encode()) <= 160 and na != nb
-    assert "%" not in na[-14:]  # the cut never leaves a half escape before the hash
+    prefix = na.rsplit("~", 1)[0]
+    assert re.fullmatch(r"(?:[a-z0-9._-]|%[0-9A-F]{2})+", prefix)  # the cut never leaves a half escape
 
 
 def test_collect_diffs_finds_files_with_awkward_names(tmp_path):
@@ -296,14 +297,18 @@ def test_embedded_json_cannot_change_how_the_page_parses_its_script_block(tmp_pa
     assert "\\u003c!--" in script
 
 
-def test_a_diff_that_quotes_a_template_marker_is_not_reported_as_a_leftover(tmp_path):
-    gen = _gen()
+@pytest.mark.parametrize("marker", ["/*__SCENES__*/[]", "/*__QUIZ__*/[]", "/*__DIFFS__*/{}", "/*__CTXCODE__*/{}"])
+def test_a_diff_that_quotes_any_template_slot_cannot_capture_a_real_slot(tmp_path, marker):
+    gen = _gen(ctxcode={"retry": [{"k": "v"}]})
     d = tmp_path / "diff_by_file"
     d.mkdir()
-    (d / assemble.diff_filename("net/transport.py")).write_text("+x = '/*__SCENES__*/[]'\n")
+    (d / assemble.diff_filename("net/transport.py")).write_text(f"+x = '{marker}'\n")
     html, stderr = _assemble(tmp_path, gen)
     assert "WARNING" not in stderr
-    assert "/*__SCENES__*/[]" in html  # it is in the embedded diff, harmless
+    ctx = re.search(r"const CTXCODE\s*=\s*(\{.*?\});\n", html, re.S).group(1)
+    assert json.loads(ctx) == {"retry": [{"k": "v"}]}
+    scenes = re.search(r"const SCENES\s*=\s*(\{.*?\});\n", html, re.S).group(1)
+    assert isinstance(json.loads(scenes), dict) and "context" in json.loads(scenes)
 
 
 def test_play_never_parses_a_model_id_as_a_css_selector():

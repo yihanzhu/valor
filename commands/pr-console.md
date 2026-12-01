@@ -61,7 +61,8 @@ def unquote(token):
             n = s[i + 1]
             if n in "01234567":
                 out.append(int(s[i + 1:i + 4], 8)); i += 4; continue
-            out.extend({"n": b"\n", "t": b"\t"}.get(n, n.encode())); i += 2; continue
+            out.extend({"a": b"\a", "b": b"\b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t",
+                        "v": b"\v"}.get(n, n.encode())); i += 2; continue
         out.extend(c.encode()); i += 1
     return out.decode("utf-8", "replace")
 
@@ -71,8 +72,9 @@ by_len = sorted(paths, key=len, reverse=True)
 n = 0
 for chunk in re.split(r"(?m)^(?=diff --git )", raw):
     header = chunk.split("\n", 1)[0]
-    if '"b/' in header:                      # quoted destination
-        dest = unquote(header[header.rindex(' "b/') + 1:])[2:]
+    quoted = re.search(r'(?:^| )("b/(?:[^"\\]|\\.)*")$', header)   # git quotes odd destinations
+    if quoted:
+        dest = unquote(quoted.group(1))[2:]
         path = dest if dest in paths else None
     else:
         path = next((p for p in by_len if header.endswith(" b/" + p)), None)

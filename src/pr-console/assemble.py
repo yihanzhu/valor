@@ -201,15 +201,30 @@ def set_text(template, elem_id, text):
     )
 
 
-def inject(template, key, value):
-    marker = "/*__%s__*/" % key
-    # Every `<` becomes \u003c: JSON strings keep their value, and neither `</script>`
-    # nor `<!--` + `<script` can change how the page's HTML parser reads the block.
-    payload = json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
-    # placeholder appears as `/*__KEY__*/[]` or `/*__KEY__*/{}`
-    out, n = re.subn(re.escape(marker) + r"(\[\]|\{\})", lambda m: payload, template, count=1)
-    if n != 1:
-        print("WARNING: slot %s not found in template" % marker, file=sys.stderr)
+SLOTS = ("SCENES", "QUIZ", "DIFFS", "CTXCODE")
+
+
+def inject_all(template, values):
+    """Fill every `/*__KEY__*/[]` / `{}` slot in ONE pass over the template.
+
+    One pass matters: filling slots one after another would search text that an
+    earlier slot already put in (a diff that quotes `/*__CTXCODE__*/{}` would
+    capture the real slot). Every `<` in the JSON becomes \\u003c, so neither
+    `</script>` nor `<!--` + `<script` can change how the HTML parser reads the
+    block. Each slot must occur exactly once in the template."""
+    payloads = {k: json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") for k, v in values.items()}
+    pattern = re.compile(r"/\*__(%s)__\*/(\[\]|\{\})" % "|".join(SLOTS))
+    seen = []
+
+    def fill(m):
+        seen.append(m.group(1))
+        return payloads[m.group(1)]
+
+    out = pattern.sub(fill, template)
+    for key in SLOTS:
+        if seen.count(key) != 1:
+            print("WARNING: template slot /*__%s__*/ found %d times (expected 1)" % (key, seen.count(key)),
+                  file=sys.stderr)
     return out
 
 
@@ -228,16 +243,7 @@ def main():
     ctxcode = g.get("ctxcode", {})
 
     tpl = open(a.template, encoding="utf-8").read()
-    # Check the TEMPLATE's slots, before any PR text is in the page: a diff that
-    # happens to contain a marker must not trip the check.
-    for key in ("SCENES", "QUIZ", "DIFFS", "CTXCODE"):
-        if tpl.count("/*__%s__*/" % key) != 1:
-            print("WARNING: leftover placeholder /*__%s__*/ (template slot count != 1)" % key,
-                  file=sys.stderr)
-    tpl = inject(tpl, "SCENES", scenes)
-    tpl = inject(tpl, "QUIZ", quiz)
-    tpl = inject(tpl, "DIFFS", diffs)
-    tpl = inject(tpl, "CTXCODE", ctxcode)
+    tpl = inject_all(tpl, {"SCENES": scenes, "QUIZ": quiz, "DIFFS": diffs, "CTXCODE": ctxcode})
 
     # header: tab title, on-page heading, and the one-line summary for a cold
     # reviewer — all per-PR, from the generator output
