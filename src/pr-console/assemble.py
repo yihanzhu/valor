@@ -58,11 +58,49 @@ def _label(v):
     return str(v).split("\n")
 
 
+IMPACTS = ("new", "chg", "ctx")
+
+
+def safe_impact(value, default="ctx"):
+    """The generator may return any string. Only the three known impacts reach the
+    page (the template puts it in a class attribute)."""
+    return value if value in IMPACTS else default
+
+
+_NAME_SAFE = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
+_MAX_NAME = 120  # leaves room for the hash and suffix under the 255-byte file name limit
+
+
+def _fnv1a32(data: bytes) -> str:
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return "%08x" % h
+
+
+def diff_filename(path):
+    """File name of a per-file diff. Every byte outside [a-z0-9._-] is percent-
+    encoded (uppercase too, so a case-insensitive disk cannot merge Foo and foo),
+    which is reversible: no two paths share a name (a/b.py vs a__b.py, spaces).
+    A name over the limit is cut and given a hash of the whole path. The same rule
+    is in generate.js and in commands/pr-console.md."""
+    enc = "".join(c if c in _NAME_SAFE else "".join("%%%02X" % b for b in c.encode("utf-8"))
+                  for c in path)
+    if len(enc) > _MAX_NAME:
+        cut = _MAX_NAME
+        if enc[cut - 1] == "%":      # never cut inside a %XX escape
+            cut -= 1
+        elif enc[cut - 2] == "%":
+            cut -= 2
+        enc = enc[:cut] + "~" + _fnv1a32(path.encode("utf-8"))
+    return enc + ".diff"
+
+
 def norm_node(n, *, code=False):
     o = {
         "id": n["id"],
         "label": _label(n["label"]),
-        "impact": n.get("impact", "ctx"),
+        "impact": safe_impact(n.get("impact")),
         "phase": n.get("phase", "both"),
         "detail": _detail(n),
     }
@@ -84,7 +122,7 @@ def build_scenes(g):
     # ---- L1 context ----
     ctx = g["context"]
     sysn = dict(ctx["system"])
-    sysn["impact"] = sysn.get("impact", "chg")
+    sysn["impact"] = safe_impact(sysn.get("impact"), "chg")
     sysn["phase"] = "both"
     sysn["drill"] = "container"
     nodes = [norm_node(sysn)] + [norm_node(a) for a in ctx.get("actors", [])]
@@ -100,7 +138,7 @@ def build_scenes(g):
     for it in cons.get("items", []):
         nn = norm_node(it)
         nn["drill"] = "cmp_" + it["id"]
-        nn["impact"] = it.get("impact", "chg")
+        nn["impact"] = safe_impact(it.get("impact"), "chg")
         citems.append(nn)
         if it.get("cap"):
             caps[it["id"]] = it["cap"]
@@ -140,7 +178,7 @@ def collect_diffs(scenes, diffdir):
             f = n.get("file")
             if not f or f in diffs:
                 continue
-            fn = os.path.join(diffdir, f.replace("/", "__") + ".diff")
+            fn = os.path.join(diffdir, diff_filename(f))
             if os.path.exists(fn):
                 diffs[f] = open(fn, encoding="utf-8").read().rstrip("\n")
     return diffs
@@ -163,11 +201,31 @@ def set_text(template, elem_id, text):
     )
 
 
-def inject(template, key, value):
-    marker = "/*__%s__*/" % key
-    payload = json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
-    # placeholder appears as `/*__KEY__*/[]` or `/*__KEY__*/{}`
-    return re.sub(re.escape(marker) + r"(\[\]|\{\})", lambda m: payload, template, count=1)
+SLOTS = ("SCENES", "QUIZ", "DIFFS", "CTXCODE")
+
+
+def inject_all(template, values):
+    """Fill every `/*__KEY__*/[]` / `{}` slot in ONE pass over the template.
+
+    One pass matters: filling slots one after another would search text that an
+    earlier slot already put in (a diff that quotes `/*__CTXCODE__*/{}` would
+    capture the real slot). Every `<` in the JSON becomes \\u003c, so neither
+    `</script>` nor `<!--` + `<script` can change how the HTML parser reads the
+    block. Each slot must occur exactly once in the template."""
+    payloads = {k: json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") for k, v in values.items()}
+    pattern = re.compile(r"/\*__(%s)__\*/(\[\]|\{\})" % "|".join(SLOTS))
+    seen = []
+
+    def fill(m):
+        seen.append(m.group(1))
+        return payloads[m.group(1)]
+
+    out = pattern.sub(fill, template)
+    for key in SLOTS:
+        if seen.count(key) != 1:
+            print("WARNING: template slot /*__%s__*/ found %d times (expected 1)" % (key, seen.count(key)),
+                  file=sys.stderr)
+    return out
 
 
 def main():
@@ -185,10 +243,7 @@ def main():
     ctxcode = g.get("ctxcode", {})
 
     tpl = open(a.template, encoding="utf-8").read()
-    tpl = inject(tpl, "SCENES", scenes)
-    tpl = inject(tpl, "QUIZ", quiz)
-    tpl = inject(tpl, "DIFFS", diffs)
-    tpl = inject(tpl, "CTXCODE", ctxcode)
+    tpl = inject_all(tpl, {"SCENES": scenes, "QUIZ": quiz, "DIFFS": diffs, "CTXCODE": ctxcode})
 
     # header: tab title, on-page heading, and the one-line summary for a cold
     # reviewer — all per-PR, from the generator output
@@ -196,15 +251,13 @@ def main():
     number = g.get("number")
     if title:
         heading = "PR #%s — %s" % (number, title) if number else title
-        tpl = re.sub(r"<title>.*?</title>",
-                     "<title>%s</title>" % re.sub(r"[<>]", "", heading), tpl, count=1)
+        # A function replacement: a PR title may hold backslashes (\d, \1) that a
+        # replacement STRING would treat as regex escapes.
+        safe_title = "<title>%s</title>" % html.escape(heading, quote=False)
+        tpl = re.sub(r"<title>.*?</title>", lambda _m: safe_title, tpl, count=1, flags=re.S)
         tpl = set_text(tpl, "prtitle", heading)
     if g.get("subtitle"):
         tpl = set_text(tpl, "prsub", g["subtitle"].strip())
-
-    for leftover in ("/*__SCENES__*/", "/*__QUIZ__*/", "/*__DIFFS__*/", "/*__CTXCODE__*/"):
-        if leftover in tpl:
-            print("WARNING: leftover placeholder %s" % leftover, file=sys.stderr)
 
     open(a.out, "w", encoding="utf-8").write(tpl)
     print("wrote %s (%d bytes)" % (a.out, len(tpl)))
