@@ -34,7 +34,8 @@ HOME=~/valor-demo claude
 
 Order matters: the installer writes the demo home's `CLAUDE.md`, and the seeder
 appends the demo-mode block to it. `seed.py` refuses to run against your real
-home, and refuses to overwrite an existing profile without `--force`.
+home, and refuses to overwrite an already-seeded profile without `--force`. A
+home that only has the installer's files is fine: that is the first run above.
 
 Then follow **[DEMO.md](DEMO.md)** — a ~20-minute run-book covering all eleven
 commands plus ambient coaching, with timings, what to say, and fallbacks.

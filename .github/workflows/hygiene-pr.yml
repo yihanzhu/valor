@@ -1,12 +1,13 @@
 name: hygiene-pr
 
-# PR titles and descriptions live on GitHub, not in git, so the file/commit
-# scans in tests.yml can't see them — and that is one way a past leak escaped.
-# This workflow scans them. It runs ONLY on pull_request, so it produces exactly
-# one definitive (never "skipped") check per PR — safe to mark required in
-# branch protection.
+# PR titles and descriptions live on GitHub, not in git, so the file scan in
+# tests.yml (the `hygiene` job) can't see them — and that is one way a past leak
+# escaped. This workflow scans them, and scans again when they are edited. It
+# runs ONLY on pull_request and its one job has no skip condition, so every run
+# is a definitive (never "skipped") `hygiene-pr` check — safe to mark required.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -24,9 +25,12 @@ jobs:
       - name: Scan PR title and description for company info
         env:
           HYGIENE_DENYLIST: ${{ secrets.HYGIENE_DENYLIST }}
-          # Passed via env (never interpolated into the shell) to avoid injection.
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
-          printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" > pr_meta.txt
+          # Read the text from the event file inside the step: values passed through
+          # `env:` are printed in the job log, and an edited-out term must not stay there.
+          python - <<'PY'
+          import json, os
+          pr = json.load(open(os.environ["GITHUB_EVENT_PATH"]))["pull_request"]
+          open("pr_meta.txt", "w").write((pr.get("title") or "") + "\n" + (pr.get("body") or "") + "\n")
+          PY
           python scripts/check_hygiene.py --mode text --input-file pr_meta.txt --redact
