@@ -142,10 +142,10 @@ def test_a_session_with_only_non_prompt_lines_stays_untitled(tmp_path):
     assert _extract_query_jsonl(f) is None
 
 
-def test_cursor_marker_still_wins_and_is_unchanged(tmp_path):
+def test_cursor_transcripts_are_read_exactly_as_before(tmp_path):
     f = tmp_path / "s.jsonl"
     _write_jsonl(f, [
-        _user("a typed prompt"),
+        {"role": "assistant", "message": {"content": [{"type": "text", "text": "hello"}]}},
         {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\ncursor prompt\n</user_query>"}]}},
     ])
     assert _extract_query_jsonl(f) == "cursor prompt"
@@ -159,3 +159,46 @@ def test_collect_titles_claude_code_sessions_end_to_end(tmp_path, monkeypatch):
     assert rec["source"] == "claude-code"
     assert rec["title"] == "write the weekly summary for the platform team please"
     assert rec["query_preview"].startswith("write the weekly summary")
+
+
+def test_a_tool_result_quoting_the_cursor_marker_does_not_replace_the_real_prompt(tmp_path):
+    f = tmp_path / "s.jsonl"
+    _write_jsonl(f, [
+        _user("the real first prompt"),
+        _user([{"type": "tool_result", "tool_use_id": "t", "content": "<user_query>old task</user_query>"}]),
+    ])
+    assert _extract_query_jsonl(f) == "the real first prompt"
+
+
+def test_typed_text_next_to_a_reminder_block_is_kept(tmp_path):
+    f = tmp_path / "s.jsonl"
+    _write_jsonl(f, [
+        _user("<system-reminder>be careful</system-reminder>\nfix sync"),
+        _user([{"type": "text", "text": "<system-reminder>x</system-reminder>"}, {"type": "text", "text": "fix sync"}]),
+        _user("thanks"),
+    ])
+    assert _extract_query_jsonl(f) == "fix sync"
+
+
+def test_a_huge_or_absurd_line_is_skipped_not_decoded(tmp_path):
+    f = tmp_path / "s.jsonl"
+    f.write_text(
+        _json.dumps(_user("x" * 2_000_000)) + "\n"
+        + '{"type": "user", "message": {"content": ' + "9" * 5000 + "}}\n"
+        + _json.dumps(_user("the real prompt")) + "\n")
+    assert _extract_query_jsonl(f) == "the real prompt"
+
+
+def test_a_user_record_whose_message_role_is_not_user_is_ignored(tmp_path):
+    f = tmp_path / "s.jsonl"
+    _write_jsonl(f, [
+        {"type": "user", "message": {"role": "assistant", "content": "model text"}},
+        _user("the real prompt"),
+    ])
+    assert _extract_query_jsonl(f) == "the real prompt"
+
+
+def test_the_prompt_is_found_past_the_old_fifty_line_window(tmp_path):
+    f = tmp_path / "s.jsonl"
+    _write_jsonl(f, [{"type": "file-history-snapshot", "n": i} for i in range(120)] + [_user("late prompt")])
+    assert _extract_query_jsonl(f) == "late prompt"

@@ -76,25 +76,34 @@ def _collect_files(transcripts_dir: Path, cutoff: datetime) -> list[Path]:
     return files
 
 
-# Claude Code wraps non-prompt text in these (slash-command echoes, hook output,
-# reminders); a session title must come from what the user actually typed.
-_CLAUDE_NON_PROMPT_PREFIXES = (
-    "<command-name>", "<command-message>", "<command-args>", "<local-command",
-    "<system-reminder>", "<ide_", "Caveat:", "[Request interrupted",
-)
+# Claude Code wraps non-prompt text in these tags (slash-command echoes, hook
+# output, reminders). A session title must come from what the user typed.
+_CLAUDE_WRAPPER_RE = re.compile(
+    r"<(system-reminder|local-command-[a-z]+|command-[a-z]+|ide_[a-z_]+)>.*?</\1>", re.DOTALL)
+_CLAUDE_NON_PROMPT_PREFIXES = ("<command-", "<local-command", "<system-reminder>", "<ide_",
+                               "Caveat:", "[Request interrupted")
+_MAX_CLAUDE_LINE_CHARS = 1_000_000  # a pasted image/tool dump is never the prompt; do not decode it
+
+
+def _is_claude_record(obj: object) -> bool:
+    return (isinstance(obj, dict) and obj.get("type") in ("user", "assistant")
+            and isinstance(obj.get("message"), dict))
 
 
 def _claude_user_text(obj: object) -> str | None:
     """The user's typed text from one Claude Code transcript line, else None.
 
     Line shape: {"type": "user", "message": {"role": "user", "content": str | [blocks]}}.
-    Tool results, meta lines and sidechain (sub-agent) lines are not the user's prompt."""
-    if not isinstance(obj, dict) or obj.get("type") != "user":
+    Tool results, meta lines, sidechain (sub-agent) lines and wrapper tags are not
+    the user's prompt; typed text next to a wrapper is kept."""
+    if not _is_claude_record(obj) or obj.get("type") != "user":
         return None
     if obj.get("isMeta") or obj.get("isSidechain"):
         return None
-    message = obj.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
+    message = obj["message"]
+    if message.get("role", "user") != "user":
+        return None
+    content = message.get("content")
     if isinstance(content, list):
         content = " ".join(
             b.get("text", "") for b in content
@@ -102,7 +111,7 @@ def _claude_user_text(obj: object) -> str | None:
         )
     if not isinstance(content, str):
         return None
-    text = content.strip()
+    text = _CLAUDE_WRAPPER_RE.sub(" ", content).strip()
     if not text or text.startswith(_CLAUDE_NON_PROMPT_PREFIXES):
         return None
     return text
@@ -110,8 +119,9 @@ def _claude_user_text(obj: object) -> str | None:
 
 def _extract_query_jsonl(path: Path) -> str | None:
     """Cursor: the <user_query> block. Claude Code: the first real user message.
-    A Cursor marker, when present, wins (as before)."""
-    claude_text: str | None = None
+    Cursor lines are searched for the marker only (as before); Claude Code records
+    are never searched for it, so a tool result that quotes a marker cannot
+    replace the real prompt."""
     with open(path, encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
             if i >= _MAX_JSONL_SCAN_LINES:
@@ -119,17 +129,25 @@ def _extract_query_jsonl(path: Path) -> str | None:
             line = line.strip()
             if not line:
                 continue
+            claude_shaped = '"type": "user"' in line or '"type":"user"' in line
+            if claude_shaped and len(line) > _MAX_CLAUDE_LINE_CHARS:
+                continue
+            if "<user_query>" not in line and not claude_shaped:
+                continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except ValueError:  # includes JSONDecodeError and absurd integers
+                continue
+            if _is_claude_record(obj):
+                text = _claude_user_text(obj)
+                if text:
+                    return text
                 continue
             if "<user_query>" in line:
                 found = _search_for_query(obj)
                 if found:
                     return found
-            if claude_text is None:
-                claude_text = _claude_user_text(obj)
-    return claude_text
+    return None
 
 
 def _search_for_query(obj: object) -> str | None:
