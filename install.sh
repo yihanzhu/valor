@@ -46,23 +46,68 @@ VALOR_CLONE_DIR="$VALOR_HOME/repo"
 # The semver-aware "which tag is latest / is it newer" logic lives in the pure,
 # tested scripts/latest_release_tag.py; here we just query origin and format the
 # message. Offline, no release tagged yet, and already-current all degrade to a
-# clean no-op -- nothing is ever fetched, checked out, or re-installed.
+# clean no-op -- nothing is ever checked out or re-installed. Only a tag whose
+# commit is on origin/main is offered: main is the branch that PRs and checks
+# gate, so a tag pushed on any other commit never reaches users.
 
-# Print origin's latest release tag IF it is strictly newer than the version
-# installed in repo $1; otherwise print nothing. Never fetches, checks out, or
-# mutates anything. A missing resolver, an unreachable origin, or no-newer-release
-# all yield empty output (return 0), so callers cleanly no-op.
+# Print origin's newest release tag that is strictly newer than the version
+# installed in repo $1 AND whose commit is an ancestor of origin/main; otherwise
+# print nothing. A tag that fails the ancestry test is named on stderr and the
+# next newest is tried. It fetches refs and objects into the repo's .git (origin's
+# main, and the tag into FETCH_HEAD) but never touches the checkout, local tags
+# or branches. A missing resolver, an unreachable origin, a failed fetch (the
+# ancestry cannot be proven) or no-newer-release all yield empty output (return
+# 0), so callers cleanly no-op.
 resolve_newer_release() {
-    local repo_dir="$1"
+    local repo_dir="$1" quiet="${2:-}"   # quiet=quiet: no stderr notes, for the silent auto-update check
     local resolver="$SCRIPT_DIR/scripts/latest_release_tag.py"
     [ -f "$resolver" ] || return 0
-    local installed
+    local installed tags tag
     installed="$(cat "$repo_dir/VERSION" 2>/dev/null || echo "unknown")"
     # ls-remote reads origin's CURRENT tags; on failure (offline) the pipe is
-    # empty and the resolver prints nothing. `--installed` makes the resolver emit
-    # the latest tag only when it is strictly newer than $installed.
-    git -C "$repo_dir" ls-remote --tags origin 2>/dev/null \
-        | python3 "$resolver" --installed "$installed" 2>/dev/null || true
+    # empty and the resolver prints nothing. `--candidates` lists every release
+    # tag strictly newer than $installed, newest first.
+    local remote_tags main_sha tag_sha fetched rc
+    local net=(-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20)
+    remote_tags="$(git -C "$repo_dir" "${net[@]}" ls-remote --tags origin 2>/dev/null)" || return 0
+    tags="$(printf '%s\n' "$remote_tags" \
+        | python3 "$resolver" --installed "$installed" --candidates 2>/dev/null)" || return 0
+    [ -n "$tags" ] || return 0
+    # Transfers get a deadline (a stalled remote must not hang an agent-triggered
+    # check); --refmap= ignores any remote.origin.fetch mapping, so nothing is
+    # written outside the one ref (or FETCH_HEAD) named here.
+    git -C "$repo_dir" "${net[@]}" fetch --quiet --no-tags --refmap= origin \
+        "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null || return 0
+    main_sha="$(git -C "$repo_dir" rev-parse --verify --quiet refs/remotes/origin/main^{commit})" || return 0
+    for tag in $tags; do
+        # The commit the tag points to, from ls-remote itself (an annotated tag lists
+        # its peeled commit on a ^{} line): an immutable id, not the shared FETCH_HEAD.
+        tag_sha="$(printf '%s\n' "$remote_tags" | awk -v t="refs/tags/$tag^{}" '$2 == t {print $1}')"
+        [ -n "$tag_sha" ] || tag_sha="$(printf '%s\n' "$remote_tags" | awk -v t="refs/tags/$tag" '$2 == t {print $1}')"
+        [ -n "$tag_sha" ] || continue
+        # A failed fetch means the ancestry cannot be proven: offer nothing at all.
+        git -C "$repo_dir" "${net[@]}" fetch --quiet --no-tags --refmap= origin "refs/tags/$tag" 2>/dev/null \
+            || return 0
+        # The tag may have been moved since ls-remote: what was fetched must be the
+        # commit that was advertised, or the ancestry test would judge the wrong one.
+        fetched="$(git -C "$repo_dir" rev-parse --verify --quiet "FETCH_HEAD^{commit}" 2>/dev/null)" || return 0
+        if [ "$fetched" != "$tag_sha" ]; then
+            [ "$quiet" = quiet ] || echo "Ignoring release tag $tag: it changed while it was being checked." >&2
+            continue
+        fi
+        rc=0
+        git -C "$repo_dir" merge-base --is-ancestor "$tag_sha" "$main_sha" 2>/dev/null || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            echo "$tag"
+            return 0
+        fi
+        if [ "$rc" -eq 1 ]; then
+            [ "$quiet" = quiet ] || echo "Ignoring release tag $tag: its commit is not on origin/main." >&2
+        else
+            return 0   # git could not decide (e.g. missing history): offer nothing
+        fi
+    done
+    return 0
 }
 
 # Print manual update + pin instructions for a newer release $2 (installed $3, in
@@ -208,7 +253,7 @@ while [ "$#" -gt 0 ]; do
             repo_dir="$VALOR_HOME/repo"
             if [ -d "$repo_dir/.git" ]; then
                 installed="$(cat "$repo_dir/VERSION" 2>/dev/null || echo "unknown")"
-                newer="$(resolve_newer_release "$repo_dir")"
+                newer="$(resolve_newer_release "$repo_dir" quiet)"
                 if [ -n "$newer" ]; then
                     print_update_instructions "$repo_dir" "$newer" "$installed"
                 fi

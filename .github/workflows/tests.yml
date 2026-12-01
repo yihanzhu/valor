@@ -43,3 +43,13 @@ jobs:
         env:
           HYGIENE_DENYLIST: ${{ secrets.HYGIENE_DENYLIST }}
         run: python scripts/check_hygiene.py --mode ci
+      # The squash merge writes text to main that no PR check saw if the title or
+      # message was edited at merge time. This can only alert (main already has
+      # it), but a leak is then reported instead of staying silent.
+      - name: Scan the newest main commit message for company info
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          HYGIENE_DENYLIST: ${{ secrets.HYGIENE_DENYLIST }}
+        run: |
+          git log -1 --format=%B > head_msg.txt
+          python scripts/check_hygiene.py --mode text --input-file head_msg.txt --redact

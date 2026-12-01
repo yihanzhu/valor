@@ -42,15 +42,47 @@ Split the diff into per-file slices the generator/assembler expect:
 
 ```bash
 python3 - "$WORK" <<'PY'
-import re, os, sys
+import importlib.util, json, os, re, sys
 work = sys.argv[1]
-raw = open(os.path.join(work, "pr_context", "pr_diff.txt")).read()
-for p in re.split(r"(?m)^(?=diff --git )", raw):
-    m = re.search(r"^diff --git a/\S+ b/(\S+)", p)
-    if not m:
+# The file-name rule lives in ONE place (assemble.py, installed next to this command).
+spec = importlib.util.spec_from_file_location(
+    "pr_console_assemble", os.path.expanduser("~/.valor/pr-console/assemble.py"))
+assemble = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(assemble)
+
+def unquote(token):
+    """Git writes odd paths (non-ASCII, quotes, newlines) as "b/\303\251.py"."""
+    if not (token.startswith('"') and token.endswith('"')):
+        return token
+    s, out, i = token[1:-1], bytearray(), 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n in "01234567":
+                out.append(int(s[i + 1:i + 4], 8)); i += 4; continue
+            out.extend({"a": b"\a", "b": b"\b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t",
+                        "v": b"\v"}.get(n, n.encode())); i += 2; continue
+        out.extend(c.encode()); i += 1
+    return out.decode("utf-8", "replace")
+
+raw = open(os.path.join(work, "pr_context", "pr_diff.txt"), encoding="utf-8", errors="replace").read()
+paths = [f["path"] for f in json.load(open(os.path.join(work, "pr_meta.json")))["files"]]
+by_len = sorted(paths, key=len, reverse=True)
+n = 0
+for chunk in re.split(r"(?m)^(?=diff --git )", raw):
+    header = chunk.split("\n", 1)[0]
+    quoted = re.search(r'(?:^| )("b/(?:[^"\\]|\\.)*")$', header)   # git quotes odd destinations
+    if quoted:
+        dest = unquote(quoted.group(1))[2:]
+        path = dest if dest in paths else None
+    else:
+        path = next((p for p in by_len if header.endswith(" b/" + p)), None)
+    if path is None:
         continue
-    open(os.path.join(work, "diff_by_file", m.group(1).replace("/", "__") + ".diff"), "w").write(p)
-print("split ok")
+    open(os.path.join(work, "diff_by_file", assemble.diff_filename(path)), "w", encoding="utf-8").write(chunk)
+    n += 1
+print("split ok:", n, "of", len(paths), "files")
 PY
 ```
 

@@ -93,15 +93,24 @@ def load_exact_patterns(denylist_path: str) -> list[re.Pattern]:
         # and splitting on them would turn comment fragments into live patterns.
         raw += env.splitlines()
     patterns: list[re.Pattern] = []
+    bad: list[int] = []
     for n, line in enumerate(raw, 1):
         term = line.strip()
         if not term or term.startswith("#"):
             continue
         try:
             patterns.append(re.compile(term, re.IGNORECASE))
-        except re.error:
-            # Never echo the entry: in CI it would print a secret term.
-            print(f"warning: skipping invalid denylist pattern (entry {n}): (not shown)", file=sys.stderr)
+        except (re.error, OverflowError, RecursionError):
+            bad.append(n)
+    if bad:
+        # Fail closed. A skipped term is a term that no longer protects anything,
+        # and the run would still look green. Never echo the entry: in CI it
+        # would print a secret term; the entry number is enough to find it.
+        nums = ", ".join(str(n) for n in bad)
+        print(f"hygiene: invalid denylist pattern (entry {nums} of the combined list: the local "
+              "file lines first, then HYGIENE_DENYLIST); fix that regex. "
+              "Pattern not shown.", file=sys.stderr)
+        sys.exit(2)
     return patterns
 
 
@@ -157,10 +166,23 @@ def iter_tracked_files():
     for path in tracked_paths():
         if _skipped(path):
             continue
+        p = Path(path)
         try:
-            data = Path(path).read_bytes()
-        except OSError:
+            if p.is_symlink():
+                # Git stores a symlink's target path as its content; scan that text
+                # (the target itself is another tracked path or outside the repo).
+                data = os.fsencode(os.readlink(p))
+            elif p.is_dir():  # a submodule: nothing to read
+                continue
+            else:
+                data = p.read_bytes()
+        except FileNotFoundError:  # in the index but deleted from the working tree
             continue
+        except OSError as exc:
+            # Unreadable is not clean: fail rather than skip a file silently.
+            print(f"hygiene: cannot read a tracked file ({type(exc).__name__}); scan incomplete.",
+                  file=sys.stderr)
+            sys.exit(2)
         if b"\x00" in data:  # binary
             continue
         for i, text in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):

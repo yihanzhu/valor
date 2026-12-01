@@ -14,7 +14,7 @@ Usage (from the repo root):
     python3 examples/demo/seed.py ~/valor-demo # seed framework, state, evidence, fixtures
     HOME=~/valor-demo claude                   # run the demo
 
-Re-seeding is a `--force` away, and `rm -rf ~/valor-demo` is the teardown.
+Seeding right after `install.sh` is the intended order. Re-seeding is a `--force` away, and `rm -rf ~/valor-demo` is the teardown.
 Stdlib only, like the rest of Valor's runtime.
 """
 from __future__ import annotations
@@ -100,12 +100,58 @@ def resolve_target(raw: str, force: bool) -> Path:
         )
     if target in real_home.parents or target == Path(target.anchor):
         sys.exit(f"refusing to seed into {target}: pick a dedicated directory.")
-    if (target / ".valor").exists() and not force:
+    # A .valor that only holds what `install.sh` wrote (templates, untouched
+    # state) is the documented first run. Anything else is somebody's profile.
+    valor = target / ".valor"
+    if valor.exists() and not force and not _only_installer_files(valor):
         sys.exit(
-            f"{target / '.valor'} already exists. Re-seed with --force, "
-            f"or start clean with: rm -rf {target}"
+            f"{valor} already holds a profile (evidence, a demo folder, notes, or a "
+            f"customised state/framework), so it was left untouched. Seed a fresh "
+            f"directory instead (e.g. ~/valor-demo), or pass --force to replace the "
+            f"demo profile in {target}."
         )
     return target
+
+
+def _fresh_state() -> dict:
+    """The state.json a fresh install holds, from the CLI's own defaults."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("evidence_cli_defaults", CLI)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod._migrate_state_in_memory({})
+
+
+def _only_installer_files(valor: Path) -> bool:
+    """True when .valor has nothing the user or an earlier seed put there."""
+    if (valor / "evidence.sqlite").exists() or (valor / "demo").exists():
+        return False
+    carry = valor / "carry-forward"
+    if carry.is_dir() and any(carry.iterdir()):
+        return False
+    framework = valor / "career_framework.md"
+    template = REPO / "src" / "career_framework.md"
+    if framework.exists() and framework.read_bytes() != template.read_bytes():
+        return False
+    state_file = valor / "state.json"
+    if state_file.exists():
+        try:
+            state = json.loads(state_file.read_text())
+        except ValueError:
+            return False
+        if not isinstance(state, dict):
+            return False
+        # Equal to a fresh install apart from what the installer itself stamps.
+        fresh = _fresh_state()
+        for key in ("installed_version", "installed_at"):
+            state.pop(key, None)
+        for d in (state, fresh):
+            if isinstance(d.get("integrations"), dict):
+                d["integrations"].pop("github", None)  # detected at install time
+        if state != fresh:
+            return False
+    return True
 
 
 # --------------------------------------------------------------------------
