@@ -451,3 +451,15 @@ def test_console_code_nodes_anchor_into_their_diff():
         and node["anchor"] not in diffs[node["file"]]
     ]
     assert not misses, f"anchors not present in their diff: {misses}"
+
+
+def test_the_landing_excerpt_shows_the_captures_whole_confirmation_line_and_no_provenance():
+    page = (SITE / "index.html").read_text()
+    block = page.split("excerpt:hero-briefing:start", 1)[1].split("excerpt:hero-briefing:end", 1)[0]
+    capture = (REPO / "examples" / "demo" / "captures" / "01-briefing.md").read_text()
+    line = next(ln for ln in capture.splitlines() if ln.startswith("**Needs confirmation:**"))
+    sentence = line.split("** ", 1)[1]
+    assert "<strong>Needs confirmation:</strong>" in block
+    assert sentence.replace("&", "&amp;") in block  # the whole sentence, verbatim
+    assert "Recorded output from the demo profile.</p>" in block
+    assert "with v" not in block and "2026-" not in block  # provenance lives in the captures

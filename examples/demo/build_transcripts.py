@@ -205,17 +205,16 @@ EXCERPTS = {
         "blocks": [
             ("Priorities", "list", [
                 "Finish the refund idempotency key (PROJ-231 / #419 draft) -- week goal 1, \"the one that matters\"",
-                "Rollback note (docs/retry-rollback.md, started), then take #418 out of review -- unblocks PROJ-248; standing rule puts it ahead of new work",
             ]),
-            ("Needs confirmation", "text", [
+            # No heading: the capture's own line, label and sentence together.
+            ("", "line", [
                 "**Needs confirmation:** the #checkout rate-limit message is carried as \"not sent\" but can't be verified from here — confirm or drop?",
             ]),
             ("Schedule", "list", [
                 "10:30–13:30 #1 Refund idempotency key *(deep — today's only deep block)*",
-                "13:30 prep → 14:00–15:00 Checkout weekly sync — auto sync-prep will have talk points ready",
             ]),
         ],
-        "footnote": "Recorded output from the demo profile — the demo has all eleven workflows.",
+        "footnote": "Recorded output from the demo profile.",
     },
 }
 
@@ -233,6 +232,17 @@ def _inline(text: str) -> str:
     return "".join(f"<code>{p}</code>" if i % 2 else p for i, p in enumerate(parts))
 
 
+def _inline_bold(text: str) -> str:
+    """A capture line shown whole: **label** becomes <strong>, backticks-free codes as usual."""
+    out, last = [], 0
+    for m in re.finditer(r"\*\*(.+?)\*\*", text):
+        out.append(_inline(text[last:m.start()]))
+        out.append(f"<strong>{_inline(m.group(1))}</strong>")
+        last = m.end()
+    out.append(_inline(text[last:]))
+    return "".join(out)
+
+
 def render_excerpt(name: str, spec: dict, entries: list[dict]) -> str:
     entry = next((e for e in entries if e["id"] == spec["capture"]), None)
     if entry is None:
@@ -243,8 +253,12 @@ def render_excerpt(name: str, spec: dict, entries: list[dict]) -> str:
         for ln in lines:
             if _plain(ln) not in available:
                 sys.exit(f"excerpt {name}: this line is not in capture {spec['capture']!r}: {ln!r}")
-        out.append(f"                    <h4>{html.escape(heading)}</h4>")
-        if kind == "list":
+        if heading:
+            out.append(f"                    <h4>{html.escape(heading)}</h4>")
+        if kind == "line":
+            out += [f"                    <p>{_inline_bold(re.sub(r'^\\s*(?:[-*]|\\d+\\.)\\s+', '', ln.strip()))}</p>"
+                    for ln in lines]
+        elif kind == "list":
             out.append("                    <ul>")
             out += [f"                      <li>{_inline(_plain(ln))}</li>" for ln in lines]
             out.append("                    </ul>")
@@ -252,10 +266,7 @@ def render_excerpt(name: str, spec: dict, entries: list[dict]) -> str:
             out += [f"                    <p>{_inline(_plain(ln.split(':', 1)[1] if ln.startswith('**') else ln))}</p>"
                     for ln in lines]
         out.append("")
-    cw = entry.get("captured_with") or {}
     note = spec["footnote"]
-    if spec.get("show_provenance") and cw:
-        note += f" Recorded {CAPTURED_ON} with v{cw['version']}."
     out.append(f'                    <p class="footnote">{html.escape(note)}</p>')
     return "\n".join(out) + "\n"
 
