@@ -361,11 +361,13 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
         "SELECT * FROM claim_verifications WHERE claim_type = 'github_pr'").fetchall()]
     bare = [r for r in rows if r["identifier"].startswith("#")]
     for row in bare:
+        if row.get("last_verdict") == "dropped":
+            continue  # a dismissal is never moved onto a guessed sibling
         suffix = row["identifier"].lower()
         qualified = [r for r in rows
                      if not r["identifier"].startswith("#")
                      and r["identifier"].lower().endswith(suffix)]
-        if len(qualified) == 1:
+        if len(qualified) == 1 and qualified[0].get("last_verdict") != "dropped":
             dst = qualified[0]
             _merge(row, dst["claim_hash"], dst, dst["identifier"], same_claim=False)
 
@@ -673,120 +675,125 @@ def record_result(
     # One write transaction for the read AND the write: a check that fails in one
     # session must not undo a drop another session commits in between.
     conn.execute("BEGIN IMMEDIATE")
-    if claim_type in AUTO_TYPES:
-        legacy = _fetch_row(conn, claim_hash(claim_type, bare_input, resolve_bare=False))
-        if legacy is not None and str(legacy["identifier"]).startswith("#"):
-            # A legacy bare '#N' row has no repository: update it where it is. Never
-            # re-key it to this checkout (it may belong to another repository).
-            chash, identifier = legacy["claim_hash"], legacy["identifier"]
-    row = _fetch_row(conn, chash)
-    existing = dict(row) if row is not None else None
-    if result == "unverified" and existing is not None and existing["last_verdict"] == "dropped":
-        # A drop is terminal: "I could not check" never undoes it, whoever made it
-        # (the documented next step after a failed lookup is `record --result unverified`).
+    try:
+        if claim_type in AUTO_TYPES:
+            legacy = _fetch_row(conn, claim_hash(claim_type, bare_input, resolve_bare=False))
+            if legacy is not None and str(legacy["identifier"]).startswith("#"):
+                # A legacy bare '#N' row has no repository: update it where it is. Never
+                # re-key it to this checkout (it may belong to another repository).
+                chash, identifier = legacy["claim_hash"], legacy["identifier"]
+        row = _fetch_row(conn, chash)
+        existing = dict(row) if row is not None else None
+        if result == "unverified" and existing is not None and existing["last_verdict"] == "dropped":
+            # A drop is terminal: "I could not check" never undoes it, whoever made it
+            # (the documented next step after a failed lookup is `record --result unverified`).
+            conn.rollback()
+            conn.close()
+            kept = dict(existing)
+            kept["display"] = make_display(kept, now_dt)
+            kept["escalate_eligible"] = False
+            return kept
+
+        if existing is None:
+            miss_count = 0
+            day_count = 0
+            resolved_at = None
+            first_seen = now_iso
+            created_at = now_iso
+            last_counted_date = None
+        else:
+            miss_count = existing["miss_count"] or 0
+            day_count = existing["day_count"] or 0
+            resolved_at = existing["resolved_at"]
+            first_seen = existing["first_seen"] or now_iso
+            created_at = existing["created_at"] or now_iso
+            last_counted_date = existing["last_counted_date"]
+
+        if result == "resolved":
+            verified = 1
+            frozen = 0
+            day_count = 0
+            miss_count = 0
+            if resolved_at is None:
+                resolved_at = now_iso
+            last_checked = now_iso
+        elif result == "dropped":
+            verified = None
+            frozen = 0
+            if resolved_at is None:
+                resolved_at = now_iso
+            last_checked = now_iso
+        elif result == "unresolved":
+            verified = 0
+            frozen = 0
+            # Increment at most once per calendar day so briefing+wrapup on the
+            # same day don't double-count.
+            if last_counted_date != today:
+                day_count += increment
+                miss_count += 1
+                last_counted_date = today
+            last_checked = now_iso
+        else:  # unverified -> freeze
+            verified = None
+            frozen = 1
+            # Counters untouched. last_checked NOT advanced -- the staleness clock
+            # keeps running so the next run still knows a real check is overdue.
+            last_checked = existing["last_checked"] if existing else None
+
+        conn.execute(
+            """
+            INSERT INTO claim_verifications
+                (claim_hash, claim_type, identifier, verified, last_verdict,
+                 last_checked, last_counted_date, miss_count, day_count, frozen,
+                 resolved_at, first_seen, created_at, updated_at, metadata)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(claim_hash) DO UPDATE SET
+                identifier=excluded.identifier,
+                verified=excluded.verified,
+                last_verdict=excluded.last_verdict,
+                last_checked=excluded.last_checked,
+                last_counted_date=excluded.last_counted_date,
+                miss_count=excluded.miss_count,
+                day_count=excluded.day_count,
+                frozen=excluded.frozen,
+                resolved_at=excluded.resolved_at,
+                updated_at=excluded.updated_at
+            """,
+            (
+                chash, claim_type, identifier, verified, result,
+                last_checked, last_counted_date, miss_count, day_count, frozen,
+                resolved_at, first_seen, created_at, now_iso, "{}",
+            ),
+        )
+        if claim_type in AUTO_TYPES:
+            _merge_metadata(conn, chash, {"pr_state": (pr_state or None) if by == "gh" else None})
+        if result == "dropped" and by != "gh" and (existing or {}).get("last_verdict") == "dropped":
+            # The user now owns an earlier automatic drop.
+            _merge_metadata(conn, chash, {"dropped_by": by})
+        if result == "dropped":
+            if (existing or {}).get("last_verdict") != "dropped":
+                # A fresh drop: carry-write shows it once (dropped_rendered_on unset).
+                _merge_metadata(conn, chash, {
+                    "dropped_reason": reason, "dropped_by": by, "dropped_rendered_on": None,
+                })
+            elif reason:
+                # Re-dropping an already-dropped claim only refines the reason; it
+                # must not make carry-write render it again.
+                _merge_metadata(conn, chash, {"dropped_reason": reason})
+        conn.commit()
+        new_row = dict(_fetch_row(conn, chash))
+        conn.close()
+
+        new_row["display"] = make_display(new_row, now_dt)
+        new_row["escalate_eligible"] = bool(
+            new_row["last_verdict"] == "unresolved"
+            and (new_row["miss_count"] or 0) >= escalation_threshold()
+        )
+        return new_row
+    except BaseException:
         conn.rollback()
         conn.close()
-        kept = dict(existing)
-        kept["display"] = make_display(kept, now_dt)
-        kept["escalate_eligible"] = False
-        return kept
-
-    if existing is None:
-        miss_count = 0
-        day_count = 0
-        resolved_at = None
-        first_seen = now_iso
-        created_at = now_iso
-        last_counted_date = None
-    else:
-        miss_count = existing["miss_count"] or 0
-        day_count = existing["day_count"] or 0
-        resolved_at = existing["resolved_at"]
-        first_seen = existing["first_seen"] or now_iso
-        created_at = existing["created_at"] or now_iso
-        last_counted_date = existing["last_counted_date"]
-
-    if result == "resolved":
-        verified = 1
-        frozen = 0
-        day_count = 0
-        miss_count = 0
-        if resolved_at is None:
-            resolved_at = now_iso
-        last_checked = now_iso
-    elif result == "dropped":
-        verified = None
-        frozen = 0
-        if resolved_at is None:
-            resolved_at = now_iso
-        last_checked = now_iso
-    elif result == "unresolved":
-        verified = 0
-        frozen = 0
-        # Increment at most once per calendar day so briefing+wrapup on the
-        # same day don't double-count.
-        if last_counted_date != today:
-            day_count += increment
-            miss_count += 1
-            last_counted_date = today
-        last_checked = now_iso
-    else:  # unverified -> freeze
-        verified = None
-        frozen = 1
-        # Counters untouched. last_checked NOT advanced -- the staleness clock
-        # keeps running so the next run still knows a real check is overdue.
-        last_checked = existing["last_checked"] if existing else None
-
-    conn.execute(
-        """
-        INSERT INTO claim_verifications
-            (claim_hash, claim_type, identifier, verified, last_verdict,
-             last_checked, last_counted_date, miss_count, day_count, frozen,
-             resolved_at, first_seen, created_at, updated_at, metadata)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(claim_hash) DO UPDATE SET
-            identifier=excluded.identifier,
-            verified=excluded.verified,
-            last_verdict=excluded.last_verdict,
-            last_checked=excluded.last_checked,
-            last_counted_date=excluded.last_counted_date,
-            miss_count=excluded.miss_count,
-            day_count=excluded.day_count,
-            frozen=excluded.frozen,
-            resolved_at=excluded.resolved_at,
-            updated_at=excluded.updated_at
-        """,
-        (
-            chash, claim_type, identifier, verified, result,
-            last_checked, last_counted_date, miss_count, day_count, frozen,
-            resolved_at, first_seen, created_at, now_iso, "{}",
-        ),
-    )
-    if claim_type in AUTO_TYPES:
-        _merge_metadata(conn, chash, {"pr_state": (pr_state or None) if by == "gh" else None})
-    if result == "dropped" and by != "gh" and (existing or {}).get("last_verdict") == "dropped":
-        # The user now owns an earlier automatic drop.
-        _merge_metadata(conn, chash, {"dropped_by": by})
-    if result == "dropped":
-        if (existing or {}).get("last_verdict") != "dropped":
-            # A fresh drop: carry-write shows it once (dropped_rendered_on unset).
-            _merge_metadata(conn, chash, {
-                "dropped_reason": reason, "dropped_by": by, "dropped_rendered_on": None,
-            })
-        elif reason:
-            # Re-dropping an already-dropped claim only refines the reason; it
-            # must not make carry-write render it again.
-            _merge_metadata(conn, chash, {"dropped_reason": reason})
-    conn.commit()
-    new_row = dict(_fetch_row(conn, chash))
-    conn.close()
-
-    new_row["display"] = make_display(new_row, now_dt)
-    new_row["escalate_eligible"] = bool(
-        new_row["last_verdict"] == "unresolved"
-        and (new_row["miss_count"] or 0) >= escalation_threshold()
-    )
-    return new_row
+        raise
 
 
 # --- Core: check (cache-first, auto-resolve GitHub) ----------------------
@@ -822,6 +829,28 @@ def check_artifact(
     if not verification_enabled():
         return {**base, "status": "disabled", "action": "skip", "verdict": None,
                 "display": "verification disabled"}
+
+    if claim_type in AUTO_TYPES:
+        # A legacy bare '#N' row has no repository: neither a lookup nor a verdict may
+        # be attached to it on the strength of the current checkout.
+        conn_l = get_conn()
+        ensure_table(conn_l)
+        legacy = _fetch_row(conn_l, claim_hash(claim_type, identifier, resolve_bare=False))
+        conn_l.close()
+        if legacy is not None and str(legacy["identifier"]).startswith("#"):
+            legacy = dict(legacy)
+            return {
+                **base,
+                "status": "needs_lookup",
+                "action": "perform_lookup",
+                "verdict": legacy["last_verdict"],
+                "display": make_display(legacy, _now(now)),
+                "day_count": legacy["day_count"],
+                "miss_count": legacy["miss_count"],
+                "frozen": bool(legacy["frozen"]),
+                "fresh": False,
+                "lookup": lookup_directive(claim_type, legacy["identifier"], _row_metadata(legacy)),
+            }
 
     conn = get_conn()
     ensure_table(conn)

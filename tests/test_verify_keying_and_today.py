@@ -503,3 +503,43 @@ def test_the_session_summary_keeps_the_closure_rule_and_a_null_query(verify_db, 
     entries = {e["identifier"]: e for e in summary["stale_needs_check"]}
     assert "--by gh" in entries["ExampleOrg/repo#1"]["lookup"]["resolved_if"]
     assert entries["#7"]["lookup"]["query"] is None and "Ask the user" in entries["#7"]["lookup"]["tool_hint"]
+
+
+def test_a_bare_check_cannot_undo_a_dismissed_legacy_row(verify_db, monkeypatch):
+    import hashlib
+
+    verify, _, _ = verify_db
+    monkeypatch.setattr(verify, "_current_repo", lambda: "ExampleOrg/repo-b")
+    _insert_dropped_fragment(verify, hashlib.sha1(b"github_pr|#7").hexdigest(), "#7", "user", "not mine", T0)
+    calls = []
+    gh_returns(monkeypatch, verify, "MERGED", calls)
+    r = verify.check_artifact("github_pr", "#7", now=T0 + timedelta(days=1))
+    assert calls == [] and r["action"] == "perform_lookup" and r["lookup"]["method"] == "ask_repo"
+    assert r["verdict"] == "dropped"
+    (row,) = _rows(verify)
+    assert row["identifier"] == "#7" and row["last_verdict"] == "dropped"
+
+
+def test_pass_two_never_moves_a_newer_dismissal_onto_a_guessed_sibling(verify_db, monkeypatch):
+    import hashlib
+
+    verify, _, _ = verify_db
+    _insert_dropped_fragment(verify, hashlib.sha1(b"github_pr|exampleorg/repo-b#7").hexdigest(),
+                             "ExampleOrg/repo-b#7", "gh", "closed", T0)
+    _insert_dropped_fragment(verify, hashlib.sha1(b"github_pr|#7").hexdigest(), "#7", "user", "not mine",
+                             T0 + timedelta(days=2))
+    verify.reconcile(auto=False, now=T0 + timedelta(days=3))
+    ids = sorted((r["identifier"], json.loads(r["metadata"])["dropped_by"]) for r in _rows(verify))
+    assert ids == [("#7", "user"), ("ExampleOrg/repo-b#7", "gh")]  # nothing merged, nothing transferred
+
+
+def test_an_exception_inside_record_result_releases_the_write_lock(verify_db):
+    import sqlite3
+
+    verify, _, _ = verify_db
+    with pytest.raises(TypeError):
+        verify.record_result("github_pr", "ExampleOrg/repo#9", "unresolved", now=T0, increment="x")
+    other = sqlite3.connect(verify.DB_PATH, timeout=0.2)
+    other.execute("CREATE TABLE IF NOT EXISTS probe (x)")  # would raise 'database is locked' if held
+    other.commit()
+    other.close()
