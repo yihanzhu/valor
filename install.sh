@@ -59,7 +59,7 @@ VALOR_CLONE_DIR="$VALOR_HOME/repo"
 # ancestry cannot be proven) or no-newer-release all yield empty output (return
 # 0), so callers cleanly no-op.
 resolve_newer_release() {
-    local repo_dir="$1" quiet="${2:-}"   # quiet=quiet: no stderr notes (the silent --auto-update)
+    local repo_dir="$1" quiet="${2:-}"   # quiet=quiet: no stderr notes, for the silent auto-update check
     local resolver="$SCRIPT_DIR/scripts/latest_release_tag.py"
     [ -f "$resolver" ] || return 0
     local installed tags tag
