@@ -446,7 +446,10 @@ open claim for you. Process it:
 1. `context.claims.stale_needs_check` — run each entry's embedded `lookup` with
    the matching tool (Atlassian/Slack/Drive MCP; `github_pr` entries are usually
    auto-resolved already), then
-   `verify.py record --type <T> --id "<ID>" --result <resolved|unresolved|unverified>`.
+   `verify.py record --type <T> --id "<ID>" --result <resolved|unresolved|unverified>`
+   (when the lookup shows a PR **closed unmerged**, `--result dropped --by gh`; a lookup
+   with method `ask_repo` has no command: ask the user which repository the claim is
+   about instead of guessing, and never record it against the current checkout).
    **resolved** → done: drop it from priorities and, if it closes a streak,
    record the completion. **unresolved** → surface with the real `day_count`.
    **dropped** (an auto-checked PR closed without merging) → moot: leave it out

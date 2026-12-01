@@ -294,7 +294,8 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
     healed: list[dict] = []
     rows = [dict(r) for r in conn.execute("SELECT * FROM claim_verifications").fetchall()]
 
-    def _merge(src: dict, dst_hash: str, dst: dict | None, canonical_id: str) -> None:
+    def _merge(src: dict, dst_hash: str, dst: dict | None, canonical_id: str,
+               same_claim: bool = True) -> None:
         if dst is None:
             conn.execute(
                 "UPDATE claim_verifications SET claim_hash = ?, identifier = ? WHERE claim_hash = ?",
@@ -313,15 +314,17 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
             for k in ("dropped_by", "dropped_reason"):  # who dropped it goes with the verdict
                 if k in newer_meta:
                     meta[k] = newer_meta[k]
-            if newer.get("last_verdict") == "dropped":
-                # A user's dismissal is never turned back into an automatic drop that
-                # `gh` could later reopen: if either fragment was dropped by a person,
-                # the merged row keeps that owner.
-                owners = [_row_metadata(r).get("dropped_by", "user")
-                          for r in (src, dst) if r and r.get("last_verdict") == "dropped"]
-                human = next((o for o in owners if o != "gh"), None)
-                if human:
-                    meta["dropped_by"] = human
+            if same_claim and newer.get("last_verdict") == "dropped":
+                # Fragments of ONE claim: a user's dismissal is never turned back into an
+                # automatic drop that `gh` could later reopen. (Not for pass 2, which only
+                # guesses that a bare '#N' and a qualified row are the same PR.)
+                for r in (src, dst):
+                    rm = _row_metadata(r) if r else {}
+                    if r and r.get("last_verdict") == "dropped" and rm.get("dropped_by", "user") != "gh":
+                        meta["dropped_by"] = rm.get("dropped_by", "user")
+                        if "dropped_reason" in rm:
+                            meta["dropped_reason"] = rm["dropped_reason"]
+                        break
             conn.execute(
                 """
                 UPDATE claim_verifications SET
@@ -364,7 +367,7 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
                      and r["identifier"].lower().endswith(suffix)]
         if len(qualified) == 1:
             dst = qualified[0]
-            _merge(row, dst["claim_hash"], dst, dst["identifier"])
+            _merge(row, dst["claim_hash"], dst, dst["identifier"], same_claim=False)
 
     if healed:
         conn.commit()
@@ -654,18 +657,6 @@ def record_result(
 
     now_dt = _now(now)
     now_iso = now_dt.isoformat()
-    if result == "unverified":
-        # A drop is terminal: "I could not check" never undoes it, whoever made it
-        # (the documented next step after a failed lookup is `record --result unverified`).
-        conn0 = get_conn()
-        ensure_table(conn0)
-        row0 = _fetch_row(conn0, claim_hash(claim_type, identifier))
-        conn0.close()
-        if row0 is not None and row0["last_verdict"] == "dropped":
-            kept = dict(row0)
-            kept["display"] = make_display(kept, now_dt)
-            kept["escalate_eligible"] = False
-            return kept
     # Per-day dedup is a *calendar-day* boundary the user reasons about locally
     # ("did briefing + wrapup both run today?"). Use the local day, not UTC --
     # otherwise a re-check near local midnight lands on a different UTC date and
@@ -674,12 +665,31 @@ def record_result(
     chash = claim_hash(claim_type, identifier)
     # Store the qualified form: a bare '#N' is this checkout's repository, and the
     # row must not be re-assigned to a different checkout by a later heal.
+    bare_input = identifier
     identifier = canonical_identifier(claim_type, identifier)
 
     conn = get_conn()
     ensure_table(conn)
+    # One write transaction for the read AND the write: a check that fails in one
+    # session must not undo a drop another session commits in between.
+    conn.execute("BEGIN IMMEDIATE")
+    if claim_type in AUTO_TYPES:
+        legacy = _fetch_row(conn, claim_hash(claim_type, bare_input, resolve_bare=False))
+        if legacy is not None and str(legacy["identifier"]).startswith("#"):
+            # A legacy bare '#N' row has no repository: update it where it is. Never
+            # re-key it to this checkout (it may belong to another repository).
+            chash, identifier = legacy["claim_hash"], legacy["identifier"]
     row = _fetch_row(conn, chash)
     existing = dict(row) if row is not None else None
+    if result == "unverified" and existing is not None and existing["last_verdict"] == "dropped":
+        # A drop is terminal: "I could not check" never undoes it, whoever made it
+        # (the documented next step after a failed lookup is `record --result unverified`).
+        conn.rollback()
+        conn.close()
+        kept = dict(existing)
+        kept["display"] = make_display(kept, now_dt)
+        kept["escalate_eligible"] = False
+        return kept
 
     if existing is None:
         miss_count = 0
@@ -1447,9 +1457,12 @@ def context_claims_summary(*, now: datetime | None = None, cap: int = 8) -> dict
             "display": entry["display"],
         }
         if "lookup" in entry:
+            lk = entry["lookup"]
             slim["lookup"] = {
-                "method": entry["lookup"]["method"],
-                "query": str(entry["lookup"]["query"])[:160],
+                "method": lk["method"],
+                "query": (str(lk["query"])[:160] if lk.get("query") is not None else None),
+                "tool_hint": lk.get("tool_hint"),
+                "resolved_if": lk.get("resolved_if"),
             }
         if entry.get("parked"):
             slim["parked"] = True

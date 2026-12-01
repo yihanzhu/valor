@@ -378,26 +378,128 @@ def test_the_record_cli_accepts_by_gh(verify_db, monkeypatch, capsys):
     assert json.loads(json.loads(capsys.readouterr().out)["metadata"])["dropped_by"] == "gh"
 
 
-def test_heal_keeps_a_users_dismissal_when_fragments_merge(verify_db):
-    import hashlib
+def _insert_dropped_fragment(verify, chash, identifier, by, reason, checked):
     import sqlite3
 
-    verify, _, _ = verify_db
-    # fragment 1: the legacy bare row, dropped by gh, checked more recently
     conn = sqlite3.connect(verify.DB_PATH)
     verify.ensure_table(conn)
-    meta = json.dumps({"dropped_by": "gh", "dropped_reason": "closed", "pr_state": "CLOSED"})
+    meta = json.dumps({"dropped_by": by, "dropped_reason": reason, "pr_state": "CLOSED" if by == "gh" else None})
     conn.execute(
         "INSERT INTO claim_verifications (claim_hash, claim_type, identifier, last_verdict, last_checked,"
         " miss_count, day_count, frozen, first_seen, created_at, updated_at, metadata)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (hashlib.sha1(b"github_pr|#7").hexdigest(), "github_pr", "#7", "dropped",
-         (T0 + timedelta(days=2)).isoformat(), 0, 0, 0, T0.isoformat(), T0.isoformat(), T0.isoformat(), meta))
+        (chash, "github_pr", identifier, "dropped", checked.isoformat(), 0, 0, 0,
+         T0.isoformat(), T0.isoformat(), T0.isoformat(), meta))
     conn.commit()
     conn.close()
-    # fragment 2: the qualified row, dropped by the user, checked earlier
+
+
+def test_heal_keeps_a_users_dismissal_when_fragments_of_one_claim_merge(verify_db):
+    import hashlib
+
+    verify, _, _ = verify_db
+    # the same PR under two spellings ('repo#7' gains the owner from state): a legacy
+    # hash dropped by gh (checked later) and the canonical row dropped by the user
+    _insert_dropped_fragment(verify, hashlib.sha1(b"github_pr|repo#7").hexdigest(), "repo#7",
+                             "gh", "closed", T0 + timedelta(days=2))
     verify.record_result("github_pr", "ExampleOrg/repo#7", "dropped", now=T0, reason="not mine", by="user")
     verify.reconcile(auto=False, now=T0 + timedelta(days=3))
-    merged = verify.get_claim("github_pr", "ExampleOrg/repo#7")
-    assert merged["last_verdict"] == "dropped"
-    assert json.loads(merged["metadata"])["dropped_by"] == "user"
+    rows = _rows(verify)
+    assert len(rows) == 1
+    meta = json.loads(rows[0]["metadata"])
+    assert rows[0]["last_verdict"] == "dropped" and meta["dropped_by"] == "user"
+    assert meta["dropped_reason"] == "not mine"  # the reason travels with the owner
+
+
+def test_heal_never_transfers_a_dismissal_between_repositories(verify_db, monkeypatch):
+    import hashlib
+
+    verify, _, _ = verify_db
+    # a legacy bare '#7' (repo unknown) dismissed by the user, and ANOTHER repository's
+    # gh-closed #7: the pass-2 guess must not hand the dismissal to that PR
+    _insert_dropped_fragment(verify, hashlib.sha1(b"github_pr|#7").hexdigest(), "#7",
+                             "user", "not mine", T0)
+    gh_returns(monkeypatch, verify, "CLOSED")
+    verify.check_artifact("github_pr", "ExampleOrg/repo-b#7", now=T0 + timedelta(days=1))
+    verify.reconcile(auto=False, now=T0 + timedelta(days=2))
+    gh_returns(monkeypatch, verify, "OPEN")  # repo-b's PR is reopened
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo-b#7", now=T0 + timedelta(days=40),
+                              expect_state="open")
+    assert r["verdict"] == "resolved"  # re-checked: a gh-owned drop, not a user's
+
+
+def test_the_unverified_fallback_after_ask_repo_leaves_the_bare_row_alone(verify_db, monkeypatch):
+    import hashlib
+
+    verify, _, _ = verify_db
+    monkeypatch.setattr(verify, "_current_repo", lambda: "ExampleOrg/repo-b")
+    import sqlite3
+
+    conn = sqlite3.connect(verify.DB_PATH)
+    verify.ensure_table(conn)
+    conn.execute(
+        "INSERT INTO claim_verifications (claim_hash, claim_type, identifier, last_verdict, miss_count,"
+        " day_count, frozen, first_seen, created_at, updated_at, metadata) VALUES (?,?,?,?,?,?,?,?,?,?, '{}')",
+        (hashlib.sha1(b"github_pr|#7").hexdigest(), "github_pr", "#7", "unresolved", 2, 2, 0,
+         T0.isoformat(), T0.isoformat(), T0.isoformat()))
+    conn.commit()
+    conn.close()
+    out = verify.reconcile(auto=False, now=T0 + timedelta(days=2))
+    assert out["stale_needs_check"][0]["lookup"]["method"] == "ask_repo"
+    verify.record_result("github_pr", "#7", "unverified", now=T0 + timedelta(days=2))
+    rows = _rows(verify)
+    assert [r["identifier"] for r in rows] == ["#7"]  # no 'ExampleOrg/repo-b#7' invented
+    gh_returns(monkeypatch, verify, "MERGED")
+    verify.reconcile(auto=True, now=T0 + timedelta(days=3))
+    assert [r["identifier"] for r in _rows(verify)] == ["#7"]
+
+
+def test_record_result_holds_the_write_lock_from_its_read_to_its_write(verify_db, monkeypatch):
+    """The drop check and the write are ONE transaction: while record_result is between
+    reading the row and writing it, another session cannot commit a change."""
+    import sqlite3
+
+    verify, _, _ = verify_db
+    verify.record_result("github_pr", "ExampleOrg/repo#9", "unresolved", now=T0)
+    real_fetch = verify._fetch_row
+    attempts = []
+
+    def fetch_then_try_a_concurrent_write(conn, chash):
+        row = real_fetch(conn, chash)
+        other = sqlite3.connect(verify.DB_PATH, timeout=0.2)
+        try:
+            other.execute("UPDATE claim_verifications SET last_verdict='dropped'")
+            other.commit()
+            attempts.append("wrote")
+        except sqlite3.OperationalError:
+            attempts.append("blocked")
+        finally:
+            other.close()
+        return row
+
+    monkeypatch.setattr(verify, "_fetch_row", fetch_then_try_a_concurrent_write)
+    verify.record_result("github_pr", "ExampleOrg/repo#9", "unverified", now=T0 + timedelta(days=1))
+    # the reads inside the transaction are blocked; only the final re-read (after commit) may write
+    assert attempts[0] == "blocked"
+    monkeypatch.setattr(verify, "_fetch_row", real_fetch)
+
+
+def test_the_session_summary_keeps_the_closure_rule_and_a_null_query(verify_db, monkeypatch):
+    import hashlib
+
+    verify, _, _ = verify_db
+    verify.record_result("github_pr", "ExampleOrg/repo#1", "unresolved", now=T0)
+    import sqlite3
+
+    conn = sqlite3.connect(verify.DB_PATH)
+    conn.execute(
+        "INSERT INTO claim_verifications (claim_hash, claim_type, identifier, last_verdict, miss_count,"
+        " day_count, frozen, first_seen, created_at, updated_at, metadata) VALUES (?,?,?,?,?,?,?,?,?,?, '{}')",
+        (hashlib.sha1(b"github_pr|#7").hexdigest(), "github_pr", "#7", "unresolved", 1, 1, 0,
+         T0.isoformat(), T0.isoformat(), T0.isoformat()))
+    conn.commit()
+    conn.close()
+    summary = verify.context_claims_summary(now=T0 + timedelta(days=3))
+    entries = {e["identifier"]: e for e in summary["stale_needs_check"]}
+    assert "--by gh" in entries["ExampleOrg/repo#1"]["lookup"]["resolved_if"]
+    assert entries["#7"]["lookup"]["query"] is None and "Ask the user" in entries["#7"]["lookup"]["tool_hint"]
