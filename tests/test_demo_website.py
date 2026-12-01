@@ -80,8 +80,59 @@ def test_transcripts_carry_no_unresolved_date_tokens(transcripts):
         assert "{{" not in entry["output"], f"{entry['id']} has an unrendered token"
 
 
-def test_transcript_version_matches_repo(transcripts):
-    assert transcripts["valor_version"] == (REPO / "VERSION").read_text().strip()
+def test_transcripts_carry_no_global_version_stamp(transcripts):
+    """A single valor_version stamped at build time claimed current output for
+    recordings that predate it. Provenance is per capture (captured_with)."""
+    assert "valor_version" not in transcripts
+
+
+def test_every_capture_records_what_it_was_made_with(transcripts):
+    import re
+
+    for entry in transcripts["entries"]:
+        cw = entry.get("captured_with")
+        assert cw, f"{entry['id']}: no captured_with in the capture's front matter"
+        assert re.fullmatch(r"\d+\.\d+\.\d+", cw["version"]) and re.fullmatch(r"[0-9a-f]{8}", cw["hash"])
+
+
+def test_stale_captures_are_reported_but_never_fail_the_build(transcripts, capsys):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bt", REPO / "examples" / "demo" / "build_transcripts.py")
+    bt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bt)
+    entries = [dict(e, captured_with={"version": "0.0.1", "hash": "deadbeef"}) for e in transcripts["entries"]]
+    stale = bt.stale_captures(entries)
+    assert len(stale) == len(entries) and "deadbeef" in stale[0]
+    current = [dict(e, captured_with={"version": "9.9.9", "hash": bt.content_hash(e["command"])})
+               for e in transcripts["entries"]]
+    assert bt.stale_captures(current) == []
+
+
+def test_landing_excerpt_is_generated_from_a_capture_and_in_sync():
+    """The 'real output' excerpt on the landing page is built from verbatim capture lines."""
+    import subprocess
+    import sys
+
+    r = subprocess.run([sys.executable, str(REPO / "examples" / "demo" / "build_transcripts.py"), "--check"],
+                       capture_output=True, text=True, cwd=REPO)
+    assert r.returncode == 0, r.stdout + r.stderr
+    page = (SITE / "index.html").read_text()
+    assert "excerpt:hero-briefing:start" in page and "excerpt:hero-briefing:end" in page
+
+
+def test_an_excerpt_line_that_is_not_in_its_capture_fails_the_build():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bt2", REPO / "examples" / "demo" / "build_transcripts.py")
+    bt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bt)
+    entries = [{"id": "briefing", "command": "/valor-briefing", "output": "### Priorities\n1. A real line"}]
+    spec_ok = {"capture": "briefing", "blocks": [("Priorities", "list", ["A real line"])], "footnote": "f"}
+    assert "A real line" in bt.render_excerpt("x", spec_ok, entries)
+    spec_bad = {"capture": "briefing", "blocks": [("Priorities", "list", ["A made-up line"])], "footnote": "f"}
+    with pytest.raises(SystemExit):
+        bt.render_excerpt("x", spec_bad, entries)
 
 
 # --- the page ------------------------------------------------------------

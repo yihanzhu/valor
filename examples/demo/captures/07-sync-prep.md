@@ -4,6 +4,7 @@ phrase: sync prep
 label: Project sync prep
 act: A week
 blurb: Team-facing talk points for the sync the briefing already reserved time for. Plain text, pastes clean.
+captured_with: 0.17.0 d5a8d38c
 ---
 Checkout weekly sync — Thursday 14:00. Talk points, plain text so it pastes into the shared notes.
 

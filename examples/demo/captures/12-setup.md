@@ -4,6 +4,7 @@ phrase: set up valor
 label: Setup
 act: Setup
 blurb: Paste your company's ladder, or start from one of the bundled examples. Runs once.
+captured_with: 0.17.0 507a6fc4
 ---
 Setting up Valor. Three things: your career framework, your levels, and which integrations you have.
 

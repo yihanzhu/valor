@@ -4,6 +4,7 @@ phrase: design doc for PROJ-231
 label: Design doc coach
 act: A day
 blurb: Options with trade-offs, a recommendation, and an explicit list of what you're not doing.
+captured_with: 0.17.0 8485e496
 ---
 ## Refund idempotency — PROJ-231
 

@@ -4,6 +4,7 @@ phrase: the retry cap should be configurable, not hardcoded at 30s
 label: Ambient coaching
 act: A day
 blurb: You didn't ask for coaching. It classifies the work, ties it to your target level, and records the evidence.
+captured_with: 0.17.0 6e92c7d1
 ---
 Done — `MAX_DELAY` now reads from the environment with 30s as the default:
 

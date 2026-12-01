@@ -4,6 +4,7 @@ phrase: feedback about my manager
 label: Upward feedback
 act: A review cycle
 blurb: Grounded in behaviour from your meeting notes — and honest when the evidence is thin.
+captured_with: 0.17.0 4b89743d
 ---
 Drawn from 1:1 and sync notes in this cycle's evidence. Plain text, nothing written anywhere.
 

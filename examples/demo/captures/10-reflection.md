@@ -4,6 +4,7 @@ phrase: half-year reflection
 label: Performance reflection
 act: A review cycle
 blurb: Six months of captured evidence into a review draft — including the work you forgot to log.
+captured_with: 0.17.0 d091a495
 ---
 Cycle: 2026-02-12 → 2026-08-13. 51 evidence entries, 3 weekly summaries, 6 merged PRs, 5 completed
 tickets. Draft below; nothing is written anywhere until you say so.
