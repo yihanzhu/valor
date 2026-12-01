@@ -26,7 +26,6 @@ import json
 import os
 import re
 import sys
-import urllib.parse
 
 COLS = {"context": 4, "container": 4, "component": 3}
 
@@ -68,11 +67,33 @@ def safe_impact(value, default="ctx"):
     return value if value in IMPACTS else default
 
 
+_NAME_SAFE = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
+_MAX_NAME = 120  # leaves room for the hash and suffix under the 255-byte file name limit
+
+
+def _fnv1a32(data: bytes) -> str:
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return "%08x" % h
+
+
 def diff_filename(path):
-    """File name of a per-file diff. Percent-encoding is reversible, so two paths
-    can never share a name (a/b.py vs a__b.py, or a path with spaces). The same
-    rule is in generate.js and in commands/pr-console.md."""
-    return urllib.parse.quote(path, safe="") + ".diff"
+    """File name of a per-file diff. Every byte outside [a-z0-9._-] is percent-
+    encoded (uppercase too, so a case-insensitive disk cannot merge Foo and foo),
+    which is reversible: no two paths share a name (a/b.py vs a__b.py, spaces).
+    A name over the limit is cut and given a hash of the whole path. The same rule
+    is in generate.js and in commands/pr-console.md."""
+    enc = "".join(c if c in _NAME_SAFE else "".join("%%%02X" % b for b in c.encode("utf-8"))
+                  for c in path)
+    if len(enc) > _MAX_NAME:
+        cut = _MAX_NAME
+        if enc[cut - 1] == "%":      # never cut inside a %XX escape
+            cut -= 1
+        elif enc[cut - 2] == "%":
+            cut -= 2
+        enc = enc[:cut] + "~" + _fnv1a32(path.encode("utf-8"))
+    return enc + ".diff"
 
 
 def norm_node(n, *, code=False):
@@ -182,9 +203,14 @@ def set_text(template, elem_id, text):
 
 def inject(template, key, value):
     marker = "/*__%s__*/" % key
-    payload = json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
+    # Every `<` becomes \u003c: JSON strings keep their value, and neither `</script>`
+    # nor `<!--` + `<script` can change how the page's HTML parser reads the block.
+    payload = json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
     # placeholder appears as `/*__KEY__*/[]` or `/*__KEY__*/{}`
-    return re.sub(re.escape(marker) + r"(\[\]|\{\})", lambda m: payload, template, count=1)
+    out, n = re.subn(re.escape(marker) + r"(\[\]|\{\})", lambda m: payload, template, count=1)
+    if n != 1:
+        print("WARNING: slot %s not found in template" % marker, file=sys.stderr)
+    return out
 
 
 def main():
@@ -202,6 +228,12 @@ def main():
     ctxcode = g.get("ctxcode", {})
 
     tpl = open(a.template, encoding="utf-8").read()
+    # Check the TEMPLATE's slots, before any PR text is in the page: a diff that
+    # happens to contain a marker must not trip the check.
+    for key in ("SCENES", "QUIZ", "DIFFS", "CTXCODE"):
+        if tpl.count("/*__%s__*/" % key) != 1:
+            print("WARNING: leftover placeholder /*__%s__*/ (template slot count != 1)" % key,
+                  file=sys.stderr)
     tpl = inject(tpl, "SCENES", scenes)
     tpl = inject(tpl, "QUIZ", quiz)
     tpl = inject(tpl, "DIFFS", diffs)
@@ -220,10 +252,6 @@ def main():
         tpl = set_text(tpl, "prtitle", heading)
     if g.get("subtitle"):
         tpl = set_text(tpl, "prsub", g["subtitle"].strip())
-
-    for leftover in ("/*__SCENES__*/", "/*__QUIZ__*/", "/*__DIFFS__*/", "/*__CTXCODE__*/"):
-        if leftover in tpl:
-            print("WARNING: leftover placeholder %s" % leftover, file=sys.stderr)
 
     open(a.out, "w", encoding="utf-8").write(tpl)
     print("wrote %s (%d bytes)" % (a.out, len(tpl)))

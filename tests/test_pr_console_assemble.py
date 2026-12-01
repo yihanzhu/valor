@@ -142,7 +142,6 @@ def test_missing_header_fields_leave_the_default_text(tmp_path, missing):
 import importlib.util  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
-import urllib.parse  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("pr_console_assemble", SCRIPT)
 assemble = importlib.util.module_from_spec(_spec)
@@ -196,52 +195,118 @@ def test_empty_quiz_assembles(tmp_path):
     assert re.search(r"const QUIZ\s*=\s*\[\]", html)
 
 
-@pytest.mark.parametrize("a,b", [("a/b.py", "a__b.py"), ("dir one/x y.py", "dir_one/x_y.py"), ("src/é.py", "src/e.py")])
-def test_diff_names_never_collide(a, b):
-    assert assemble.diff_filename(a) != assemble.diff_filename(b)
-    assert "/" not in assemble.diff_filename(a) and " " not in assemble.diff_filename(a)
+@pytest.mark.parametrize("a,b", [("a/b.py", "a__b.py"), ("dir one/x y.py", "dir_one/x_y.py"),
+                                 ("src/é.py", "src/e.py"), ("src/Foo.ts", "src/foo.ts")])
+def test_diff_names_never_collide_even_on_a_case_insensitive_disk(a, b):
+    na, nb = assemble.diff_filename(a), assemble.diff_filename(b)
+    assert na != nb and na.lower() != nb.lower()
+    assert "/" not in na and " " not in na and na == na.lower() or "%" in na  # only %XX hex may be upper-case
+    assert not any(c.isupper() for c in re.sub(r"%[0-9A-F]{2}", "", na))
+
+
+def test_a_very_long_path_gets_a_bounded_name_that_still_differs():
+    a = "/".join(["verylongdirectoryname"] * 12) + "/file_a.py"
+    b = "/".join(["verylongdirectoryname"] * 12) + "/file_b.py"
+    assert len(a) > 200
+    na, nb = assemble.diff_filename(a), assemble.diff_filename(b)
+    assert len(na.encode()) <= 160 and na != nb
+    assert "%" not in na[-14:]  # the cut never leaves a half escape before the hash
 
 
 def test_collect_diffs_finds_files_with_awkward_names(tmp_path):
     d = tmp_path / "d"
     d.mkdir()
-    for p in ("a/b.py", "a__b.py", "dir one/x y.py"):
+    names = ("a/b.py", "a__b.py", "dir one/x y.py", "src/Foo.ts", "src/foo.ts", "é/\"q\".py")
+    for p in names:
         (d / assemble.diff_filename(p)).write_text(f"diff for {p}\n")
-    scenes = {"c": {"kind": "component", "nodes": [{"file": p} for p in ("a/b.py", "a__b.py", "dir one/x y.py")]}}
+    scenes = {"c": {"kind": "component", "nodes": [{"file": p} for p in names]}}
     got = assemble.collect_diffs(scenes, str(d))
-    assert got == {p: f"diff for {p}" for p in ("a/b.py", "a__b.py", "dir one/x y.py")}
+    assert got == {p: f"diff for {p}" for p in names}
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 def test_generate_js_and_assemble_py_name_diffs_the_same_way():
-    paths = ["a/b.py", "a__b.py", "dir one/x y.py", "src/é.py", "weird!'()*~name.py", "100%/x.py"]
+    long_path = "/".join(["verylongdirectoryname"] * 12) + "/é.py"
+    paths = ["a/b.py", "a__b.py", "dir one/x y.py", "src/é.py", "weird!'()*~name.py", "100%/x.py",
+             "src/Foo.ts", "é/\"q\".py", "line\nbreak.py", long_path, "日本語/ファイル.py"]
     js = (REPO / "src" / "pr-console" / "generate.js").read_text(encoding="utf-8")
-    line = next(ln for ln in js.splitlines() if ln.startswith("const diffName"))
-    out = subprocess.run(["node", "-e", f"{line}\nconsole.log(JSON.stringify({json.dumps(paths)}.map(diffName)))"],
-                         capture_output=True, text=True)
+    lines = [ln for ln in js.splitlines() if ln.startswith(("const fnv1a32", "const diffName", "const diffOf"))]
+    assert len(lines) == 3
+    prog = ("const BASE='B'\n" + "\n".join(lines) +
+            f"\nconsole.log(JSON.stringify({json.dumps(paths)}.map(p => diffOf(p).replace('B/diff_by_file/',''))))")
+    out = subprocess.run(["node", "-e", prog], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
-    assert json.loads(out.stdout) == [urllib.parse.quote(p, safe="") for p in paths]
+    assert json.loads(out.stdout) == [assemble.diff_filename(p) for p in paths]
 
 
 def _split_snippet():
     text = (REPO / "commands" / "pr-console.md").read_text(encoding="utf-8")
-    m = re.search(r"python3 - \"\$WORK\" <<'PY'\n(.*?)\nPY", text, re.S)
+    m = re.search(r"python3 - \"\$WORK\" <<'PY'\n(.*?)\nPY\n```", text, re.S)
     assert m, "diff splitter snippet not found in commands/pr-console.md"
     return m.group(1)
 
 
-def test_the_documented_diff_splitter_keeps_every_file_including_awkward_names(tmp_path):
-    paths = ["a/b.py", "a__b.py", "dir one/x y.py", "new/name.py"]
+def _git_header(path, old=None):
+    """What git prints in a diff header (it quotes odd paths)."""
+    def q(p):
+        needs = any(ord(c) > 126 or c in '"\\\n\t' for c in p)
+        if not needs:
+            return p
+        body = "".join("\\%03o" % b if b > 126 or b < 32 and b not in (9, 10) else
+                       {9: "\\t", 10: "\\n", 34: '\\"', 92: "\\\\"}.get(b, chr(b))
+                       for b in p.encode())
+        return '"' + body.replace("\\011", "\\t") + '"'
+    a, b = q("a/" + (old or path)), q("b/" + path)
+    return f"diff --git {a} {b}"
+
+
+def test_the_documented_diff_splitter_keeps_every_file_including_awkward_names(tmp_path, monkeypatch):
+    long_path = "/".join(["verylongdirectoryname"] * 12) + "/file.py"
+    paths = ["a/b.py", "a__b.py", "dir one/x y.py", "new/name.py", "é/ü.py", 'q"uote.py',
+             "line\nbreak.py", "src/Foo.ts", "src/foo.ts", long_path]
     raw = "".join(
-        f"diff --git a/{p if p != 'new/name.py' else 'old/name.py'} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-x\n+y\n"
+        f"{_git_header(p, 'old/name.py' if p == 'new/name.py' else None)}\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-x\n+y {p!r}\n"
         for p in paths)
-    (tmp_path / "pr_context").mkdir()
-    (tmp_path / "diff_by_file").mkdir()
-    (tmp_path / "pr_context" / "pr_diff.txt").write_text(raw)
-    (tmp_path / "pr_meta.json").write_text(json.dumps({"files": [{"path": p} for p in paths]}))
-    r = subprocess.run([sys.executable, "-c", _split_snippet(), str(tmp_path)], capture_output=True, text=True)
+    home = tmp_path / "home"
+    (home / ".valor" / "pr-console").mkdir(parents=True)
+    shutil.copy(SCRIPT, home / ".valor" / "pr-console" / "assemble.py")
+    work = tmp_path / "work"
+    (work / "pr_context").mkdir(parents=True)
+    (work / "diff_by_file").mkdir()
+    (work / "pr_context" / "pr_diff.txt").write_text(raw, encoding="utf-8")
+    (work / "pr_meta.json").write_text(json.dumps({"files": [{"path": p} for p in paths]}))
+    r = subprocess.run([sys.executable, "-c", _split_snippet(), str(work)], capture_output=True, text=True,
+                       env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
     assert r.returncode == 0, r.stderr
-    assert "4 of 4" in r.stdout
-    for p in paths:
-        body = (tmp_path / "diff_by_file" / assemble.diff_filename(p)).read_text()
-        assert f"+++ b/{p}" in body and body.count("diff --git") == 1
+    assert f"{len(paths)} of {len(paths)}" in r.stdout, r.stdout
+    names = [assemble.diff_filename(p) for p in paths]
+    assert len(set(n.lower() for n in names)) == len(paths)
+    for p, name in zip(paths, names):
+        body = (work / "diff_by_file" / name).read_text(encoding="utf-8")
+        assert repr(p) in body and body.count("diff --git") == 1
+
+
+def test_embedded_json_cannot_change_how_the_page_parses_its_script_block(tmp_path):
+    nasty = "<!-- <script>alert(1)</script> --> </script> <\\/script>"
+    gen = _gen()
+    gen["components"]["front"]["nodes"][0]["after"] = nasty
+    html, _ = _assemble(tmp_path, gen)
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    assert "<" not in re.search(r"const SCENES\s*=\s*(\{.*?\});\n", script, re.S).group(1)
+    assert "\\u003c!--" in script
+
+
+def test_a_diff_that_quotes_a_template_marker_is_not_reported_as_a_leftover(tmp_path):
+    gen = _gen()
+    d = tmp_path / "diff_by_file"
+    d.mkdir()
+    (d / assemble.diff_filename("net/transport.py")).write_text("+x = '/*__SCENES__*/[]'\n")
+    html, stderr = _assemble(tmp_path, gen)
+    assert "WARNING" not in stderr
+    assert "/*__SCENES__*/[]" in html  # it is in the embedded diff, harmless
+
+
+def test_play_never_parses_a_model_id_as_a_css_selector():
+    text = TEMPLATE.read_text(encoding="utf-8")
+    assert "querySelector(`.node[data-id=" not in text
+    assert 'find(x=>x.dataset.id===id)' in text

@@ -20,9 +20,10 @@ const A = args || {}
 const BASE = A.base
 const FILES = A.files || []
 const PRDESC = A.prDesc || ''
-// Same rule as assemble.py diff_filename(): percent-encode everything but A-Za-z0-9 . _ - ~
-const diffName = p => encodeURIComponent(p).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
-const diffOf = p => `${BASE}/diff_by_file/${diffName(p)}.diff`
+// Same rule as assemble.py diff_filename(): percent-encode every byte outside [a-z0-9._-]; cut long names and add an FNV-1a hash.
+const fnv1a32 = b => { let h = 0x811c9dc5; for (const x of b) h = Math.imul(h ^ x, 0x01000193) >>> 0; return h.toString(16).padStart(8, '0') }
+const diffName = p => { let enc = ''; for (const ch of p) enc += /[a-z0-9._-]/.test(ch) ? ch : [...new TextEncoder().encode(ch)].map(b => '%' + b.toString(16).toUpperCase().padStart(2, '0')).join(''); if (enc.length > 120) { let c = 120; if (enc[c - 1] === '%') c -= 1; else if (enc[c - 2] === '%') c -= 2; enc = enc.slice(0, c) + '~' + fnv1a32(new TextEncoder().encode(p)) } return enc + '.diff' }
+const diffOf = p => `${BASE}/diff_by_file/${diffName(p)}`
 const FULLDIFF = `${BASE}/pr_context/pr_diff.txt`
 
 const EDGE = { type:'object', additionalProperties:false,
