@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "check_hygiene.py"
 
@@ -268,3 +269,107 @@ def test_invalid_denylist_entry_is_not_echoed(tmp_path):
     )
     assert "secretterm" not in r.stderr
     assert "invalid denylist pattern" in r.stderr
+
+
+# --- fail closed (C11) ---
+def _run_env(tmp_path, mode, env_extra, args=()):
+    env = {**os.environ, **env_extra}
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "--mode", mode, "--denylist", str(tmp_path / "none"), *args],
+        cwd=tmp_path, capture_output=True, text=True, env=env,
+    )
+
+
+def test_an_invalid_denylist_pattern_fails_in_every_mode_without_echoing_it(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    (tmp_path / "t.txt").write_text("x\n")
+    for mode, args in (("ci", ()), ("tree", ()), ("staged", ()), ("text", ("--input-file", "t.txt")),
+                       ("msg", ("--commit-msg-file", "t.txt"))):
+        r = _run_env(tmp_path, mode, {"HYGIENE_DENYLIST": "good\nsecret(term\n"}, args)
+        assert r.returncode == 2, (mode, r.stdout, r.stderr)
+        assert "secret" not in r.stderr and "entry 2" in r.stderr
+        assert "OK" not in r.stdout
+
+
+def test_an_unreadable_tracked_file_fails_the_scan(tmp_path):
+    _repo_with_path(tmp_path, "locked.md")
+    f = tmp_path / "locked.md"
+    f.chmod(0o000)
+    try:
+        if os.access(f, os.R_OK):
+            import pytest
+            pytest.skip("running as a user that ignores file permissions")
+        r = _run_env(tmp_path, "tree", {"HYGIENE_DENYLIST": r"\bacmeterm\b"})
+    finally:
+        f.chmod(0o644)
+    assert r.returncode == 2 and "scan incomplete" in r.stderr
+
+
+def test_a_file_deleted_from_the_working_tree_is_not_an_error(tmp_path):
+    _repo_with_path(tmp_path, "gone.md")
+    (tmp_path / "gone.md").unlink()
+    assert _run_env(tmp_path, "tree", {"HYGIENE_DENYLIST": r"\bacmeterm\b"}).returncode == 0
+
+
+def test_a_non_ascii_tracked_name_with_a_banned_term_is_flagged(tmp_path):
+    _repo_with_path(tmp_path, "né.txt")
+    (tmp_path / "né.txt").write_text("mentions acmeterm\n")
+    r = _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": r"\bacmeterm\b"})
+    assert r.returncode == 1
+
+
+def test_a_failed_git_listing_is_not_a_pass(tmp_path):
+    r = _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": r"\bacmeterm\b", "GIT_DIR": str(tmp_path / "nope")})
+    assert r.returncode == 2 and "OK" not in r.stdout
+
+
+# --- workflows (C3 code part) ---
+def _workflow(name):
+    return (REPO / ".github" / "workflows" / name).read_text()
+
+
+def _job_block(workflow, job):
+    text = _workflow(workflow)
+    block = text.split(f"\n  {job}:", 1)[1]
+    return re.split(r"\n  [a-z-]+:\n", block, maxsplit=1)[0]
+
+
+def _code_lines(block):
+    return "\n".join(ln for ln in block.splitlines() if not ln.lstrip().startswith("#"))
+
+
+def test_hygiene_pr_rescans_when_the_title_or_body_is_edited():
+    assert "types: [opened, synchronize, reopened, edited]" in _code_lines(_workflow("hygiene-pr.yml"))
+
+
+def test_hygiene_pr_reads_the_text_from_the_event_file_not_from_env():
+    code = _code_lines(_job_block("hygiene-pr.yml", "hygiene-pr"))
+    assert "GITHUB_EVENT_PATH" in code
+    assert "github.event.pull_request.title" not in code and "github.event.pull_request.body" not in code
+
+
+def test_main_pushes_scan_the_new_head_commit_message():
+    code = _code_lines(_job_block("tests.yml", "hygiene"))
+    step = code.split("- name: Scan the newest main commit message for company info", 1)[1]
+    assert "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" in step
+    assert "git log -1 --format=%B > head_msg.txt" in step
+    assert "--mode text --input-file head_msg.txt --redact" in step
+
+
+def test_workflow_comments_do_not_claim_checks_that_do_not_exist():
+    assert not re.search(r"file/commit\s+#?\s*scans", _workflow("hygiene-pr.yml"))
+    assert "commit scans" not in _workflow("hygiene-pr.yml")
+
+
+def test_a_symlink_target_with_a_banned_term_is_flagged(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    (tmp_path / "link").symlink_to("somewhere/acmeterm/missing")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    r = _run_env(tmp_path, "tree", {"HYGIENE_DENYLIST": r"\bacmeterm\b"})
+    assert r.returncode == 1
+
+
+def test_a_pathological_pattern_is_reported_by_entry_number(tmp_path):
+    _repo_with_path(tmp_path, "a.md")
+    r = _run_env(tmp_path, "ci", {"HYGIENE_DENYLIST": "a{99999999999}"})
+    assert r.returncode == 2 and "Traceback" not in r.stderr and "entry 1" in r.stderr
