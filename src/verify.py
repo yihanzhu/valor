@@ -313,6 +313,15 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
             for k in ("dropped_by", "dropped_reason"):  # who dropped it goes with the verdict
                 if k in newer_meta:
                     meta[k] = newer_meta[k]
+            if newer.get("last_verdict") == "dropped":
+                # A user's dismissal is never turned back into an automatic drop that
+                # `gh` could later reopen: if either fragment was dropped by a person,
+                # the merged row keeps that owner.
+                owners = [_row_metadata(r).get("dropped_by", "user")
+                          for r in (src, dst) if r and r.get("last_verdict") == "dropped"]
+                human = next((o for o in owners if o != "gh"), None)
+                if human:
+                    meta["dropped_by"] = human
             conn.execute(
                 """
                 UPDATE claim_verifications SET
@@ -584,11 +593,24 @@ def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = N
         }
     if claim_type == "github_pr":
         want = (expect_state or "").strip().lower()
+        repo_spec, num = _parse_pr_identifier(identifier.strip(), _read_state().get("github_owner", ""))
+        if num and not repo_spec:
+            # A legacy bare '#N' has no repository of its own. `gh pr view N` would use
+            # whatever checkout the agent happens to be in (another repo's PR N).
+            return {
+                "method": "ask_repo",
+                "query": None,
+                "tool_hint": (f"'#{num}' has no repository. Ask the user which repository it "
+                              "belongs to, then re-register it as owner/repo#N. Do not guess "
+                              "from the current checkout."),
+                "resolved_if": "n/a until the repository is known",
+            }
+        repo_arg = f" --repo {repo_spec}" if repo_spec else ""
         return {
             "method": "gh",
-            "query": f"gh pr view {identifier.lstrip('#')} --json state,mergedAt,closedAt",
+            "query": f"gh pr view {num or identifier}{repo_arg} --json state,mergedAt,closedAt",
             "tool_hint": "gh CLI (verify.py checks this automatically when gh is present)",
-            "resolved_if": "the PR is merged (closed unmerged -> dropped)",
+            "resolved_if": "the PR is merged (closed unmerged -> record dropped with --by gh)",
             **({"asked": f"is the PR {want.upper()}? Answer that from its state, but "
                          "record the verdict by the rule above (merged -> resolved), "
                          "never 'resolved' just because the asked state matched"} if want else {}),
@@ -632,6 +654,18 @@ def record_result(
 
     now_dt = _now(now)
     now_iso = now_dt.isoformat()
+    if result == "unverified":
+        # A drop is terminal: "I could not check" never undoes it, whoever made it
+        # (the documented next step after a failed lookup is `record --result unverified`).
+        conn0 = get_conn()
+        ensure_table(conn0)
+        row0 = _fetch_row(conn0, claim_hash(claim_type, identifier))
+        conn0.close()
+        if row0 is not None and row0["last_verdict"] == "dropped":
+            kept = dict(row0)
+            kept["display"] = make_display(kept, now_dt)
+            kept["escalate_eligible"] = False
+            return kept
     # Per-day dedup is a *calendar-day* boundary the user reasons about locally
     # ("did briefing + wrapup both run today?"). Use the local day, not UTC --
     # otherwise a re-check near local midnight lands on a different UTC date and
@@ -1466,6 +1500,7 @@ def cmd_check(args: argparse.Namespace) -> None:
 def cmd_record(args: argparse.Namespace) -> None:
     print(json.dumps(record_result(
         args.type, args.id, args.result, now=_cli_now(args.now), reason=args.reason,
+        by=getattr(args, "by", "user"),
     ), indent=2, default=str))
 
 
@@ -1564,6 +1599,9 @@ def main() -> None:
     p_record.add_argument("--result", required=True, choices=VERDICTS)
     p_record.add_argument("--reason", default=None,
                           help="dropped only: why, e.g. 'not mine' or 'no longer needed'")
+    p_record.add_argument("--by", choices=("user", "gh"), default="user",
+                          help="Who established the verdict: 'user' (default) or 'gh' when a "
+                               "lookup confirmed a PR was closed unmerged")
     p_record.add_argument("--now", default=None, help="ISO timestamp override (testing)")
 
     p_get = sub.add_parser("get", help="Show a single claim's cached state")

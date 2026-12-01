@@ -179,6 +179,10 @@ marked `parked` — the daily briefing skips them; the weekly owns them.
      around to confirm). The claim is **demoted** to "unverified — confirm or
      drop?" and its counter is **frozen**. Surface it exactly that way; never
      re-assert a frozen claim as fact and never advance its day count.
+     (A claim that is already **dropped** stays dropped: `unverified` never undoes
+     a drop. When a lookup confirms a PR was closed unmerged, record it with
+     `--result dropped --by gh`, so a later reopen can still be noticed; a person's
+     dismissal is recorded without `--by`.)
    - **dropped** — the user said "not needed / not mine / stop mentioning
      this" (pass `--reason`), or `gh` found the PR closed without merging.
      Terminal: the counter stops, the claim leaves every worklist, and it is

@@ -3,6 +3,7 @@ D13: `list --today` returns today only."""
 
 import argparse
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -320,6 +321,83 @@ def test_gh_failing_on_a_stale_drop_keeps_the_drop(verify_db, monkeypatch):
     assert verify.get_claim("github_pr", "ExampleOrg/repo#9")["last_verdict"] == "dropped"
 
 
-def test_a_bare_number_lookup_has_no_hash_sign_to_be_read_as_a_comment(verify_db):
+def test_a_bare_number_lookup_asks_for_the_repository_instead_of_guessing(verify_db):
     verify, _, _ = verify_db
-    assert verify.lookup_directive("github_pr", "#7")["query"] == "gh pr view 7 --json state,mergedAt,closedAt"
+    d = verify.lookup_directive("github_pr", "#7")
+    assert d["method"] == "ask_repo" and d["query"] is None
+    assert "Ask the user which repository" in d["tool_hint"]
+
+
+def test_a_qualified_lookup_names_the_repository(verify_db):
+    verify, _, _ = verify_db
+    d = verify.lookup_directive("github_pr", "ExampleOrg/repo-a#7")
+    assert d["query"] == "gh pr view 7 --repo ExampleOrg/repo-a --json state,mergedAt,closedAt"
+    assert "#" not in d["query"]
+
+# --- review round on #104: drops are never undone by a failed check -----------------
+def test_following_the_documented_next_step_after_a_failed_lookup_keeps_the_drop(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "CLOSED")
+    verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0)
+    monkeypatch.setattr(verify, "_run_gh", lambda args: None)  # gh fails on the stale re-check
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0 + timedelta(days=30),
+                              expect_state="open")
+    assert r["action"] == "perform_lookup"
+    # the documented next step when the agent cannot look it up either:
+    kept = verify.record_result("github_pr", "ExampleOrg/repo#9", "unverified", now=T0 + timedelta(days=30))
+    assert kept["last_verdict"] == "dropped" and kept["frozen"] == 0
+    out = verify.reconcile(auto=False, now=T0 + timedelta(days=31))
+    assert out["summary"]["stale_needs_check"] == 0  # not back on the worklist
+
+
+def test_a_user_drop_is_also_never_undone_by_unverified(verify_db):
+    verify, _, _ = verify_db
+    verify.record_result("github_pr", "ExampleOrg/repo#9", "dropped", now=T0, reason="not mine", by="user")
+    kept = verify.record_result("github_pr", "ExampleOrg/repo#9", "unverified", now=T0 + timedelta(days=1))
+    assert kept["last_verdict"] == "dropped"
+    assert json.loads(kept["metadata"])["dropped_by"] == "user"
+
+
+def test_a_confirmed_closure_recorded_by_gh_keeps_gh_ownership(verify_db, monkeypatch):
+    verify, _, _ = verify_db
+    gh_returns(monkeypatch, verify, "CLOSED")
+    verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0)
+    verify.record_result("github_pr", "ExampleOrg/repo#9", "dropped", now=T0 + timedelta(days=30),
+                         reason="PR closed unmerged", by="gh")
+    assert json.loads(verify.get_claim("github_pr", "ExampleOrg/repo#9")["metadata"])["dropped_by"] == "gh"
+    gh_returns(monkeypatch, verify, "OPEN")  # reopened later: a gh-owned drop may be re-checked
+    r = verify.check_artifact("github_pr", "ExampleOrg/repo#9", now=T0 + timedelta(days=60), expect_state="open")
+    assert r["verdict"] == "resolved"
+
+
+def test_the_record_cli_accepts_by_gh(verify_db, monkeypatch, capsys):
+    verify, _, _ = verify_db
+    monkeypatch.setattr(sys, "argv", ["verify.py", "record", "--type", "github_pr", "--id",
+                                      "ExampleOrg/repo#9", "--result", "dropped", "--by", "gh"])
+    verify.main()
+    assert json.loads(json.loads(capsys.readouterr().out)["metadata"])["dropped_by"] == "gh"
+
+
+def test_heal_keeps_a_users_dismissal_when_fragments_merge(verify_db):
+    import hashlib
+    import sqlite3
+
+    verify, _, _ = verify_db
+    # fragment 1: the legacy bare row, dropped by gh, checked more recently
+    conn = sqlite3.connect(verify.DB_PATH)
+    verify.ensure_table(conn)
+    meta = json.dumps({"dropped_by": "gh", "dropped_reason": "closed", "pr_state": "CLOSED"})
+    conn.execute(
+        "INSERT INTO claim_verifications (claim_hash, claim_type, identifier, last_verdict, last_checked,"
+        " miss_count, day_count, frozen, first_seen, created_at, updated_at, metadata)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (hashlib.sha1(b"github_pr|#7").hexdigest(), "github_pr", "#7", "dropped",
+         (T0 + timedelta(days=2)).isoformat(), 0, 0, 0, T0.isoformat(), T0.isoformat(), T0.isoformat(), meta))
+    conn.commit()
+    conn.close()
+    # fragment 2: the qualified row, dropped by the user, checked earlier
+    verify.record_result("github_pr", "ExampleOrg/repo#7", "dropped", now=T0, reason="not mine", by="user")
+    verify.reconcile(auto=False, now=T0 + timedelta(days=3))
+    merged = verify.get_claim("github_pr", "ExampleOrg/repo#7")
+    assert merged["last_verdict"] == "dropped"
+    assert json.loads(merged["metadata"])["dropped_by"] == "user"
