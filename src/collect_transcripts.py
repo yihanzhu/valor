@@ -16,7 +16,7 @@ from pathlib import Path
 
 USER_QUERY_RE = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
 
-_MAX_JSONL_SCAN_LINES = 50
+_MAX_JSONL_SCAN_LINES = 200  # Claude Code files open with several non-message lines
 _MAX_TXT_READ_BYTES = 50 * 1024
 
 
@@ -76,21 +76,83 @@ def _collect_files(transcripts_dir: Path, cutoff: datetime) -> list[Path]:
     return files
 
 
+# Claude Code wraps non-prompt text in these tags (slash-command echoes, hook
+# output, reminders). A session title must come from what the user typed.
+_CLAUDE_WRAPPER_RE = re.compile(
+    r"\A\s*<(system-reminder|local-command-[a-z]+|command-[a-z]+|ide_[a-z_]+)>.*?</\1>", re.DOTALL)
+_CLAUDE_USER_TYPE_RE = re.compile(r'"type"\s*:\s*"user"')
+_CLAUDE_NON_PROMPT_PREFIXES = ("<command-", "<local-command", "<system-reminder>", "<ide_",
+                               "Caveat:", "[Request interrupted")
+
+
+def _is_claude_record(obj: object) -> bool:
+    return (isinstance(obj, dict) and obj.get("type") in ("user", "assistant")
+            and isinstance(obj.get("message"), dict))
+
+
+def _claude_user_text(obj: object) -> str | None:
+    """The user's typed text from one Claude Code transcript line, else None.
+
+    Line shape: {"type": "user", "message": {"role": "user", "content": str | [blocks]}}.
+    Tool results, meta lines, sidechain (sub-agent) lines and wrapper tags are not
+    the user's prompt; typed text next to a wrapper is kept."""
+    if not _is_claude_record(obj) or obj.get("type") != "user":
+        return None
+    if obj.get("isMeta") or obj.get("isSidechain"):
+        return None
+    message = obj["message"]
+    if message.get("role") != "user":
+        return None
+    content = message.get("content")
+    if isinstance(content, list):
+        content = " ".join(
+            b.get("text", "") for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
+    if not isinstance(content, str):
+        return None
+    text = content
+    while True:  # leading wrapper blocks only: text the user typed ABOUT a tag is theirs
+        stripped = _CLAUDE_WRAPPER_RE.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    text = text.strip()
+    if not text or text.startswith(_CLAUDE_NON_PROMPT_PREFIXES):
+        return None
+    return text
+
+
 def _extract_query_jsonl(path: Path) -> str | None:
+    """Cursor: the <user_query> block. Claude Code: the first real user message.
+    Cursor lines are searched for the marker only (as before); Claude Code records
+    are never searched for it, so a tool result that quotes a marker cannot
+    replace the real prompt."""
     with open(path, encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
             if i >= _MAX_JSONL_SCAN_LINES:
                 break
             line = line.strip()
-            if not line or "<user_query>" not in line:
+            if not line:
+                continue
+            claude_shaped = bool(_CLAUDE_USER_TYPE_RE.search(line))
+            if "<user_query>" not in line and not claude_shaped:
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except ValueError:  # includes JSONDecodeError and absurd integers
                 continue
-            found = _search_for_query(obj)
-            if found:
-                return found
+            if isinstance(obj, dict) and "type" in obj:
+                # Claude Code record family (user, assistant, progress, ...): never
+                # searched for the Cursor marker, whatever it quotes.
+                text = _claude_user_text(obj)
+                if text:
+                    return text
+                continue
+            if "<user_query>" in line:
+                found = _search_for_query(obj)
+                if found:
+                    return found
     return None
 
 

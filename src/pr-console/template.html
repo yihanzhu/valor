@@ -262,7 +262,7 @@ function renderScene(sid){
   for(const n of scene.nodes){
     if(cur.phase!=="after"&&n.phase==="after")continue;
     const pp=pos[n.id];const kind=n.drill?"drill":(n.code?"codez":"leaf");
-    const g=el("g",{class:`node ${n.impact} ${kind}`,tabindex:"0",role:"button"});g.dataset.id=n.id;
+    const g=el("g",{class:`node ${impOf(n.impact)} ${kind}`,tabindex:"0",role:"button"});g.dataset.id=n.id;
     g.append(el("rect",{class:"n-rect",x:pp.x,y:pp.y,width:pp.w,height:pp.h,rx:13}));
     const lines=n.label;const hasSub=!!n.sub;
     const baseY=pp.cy+(hasSub?-6:0)-(lines.length>1?6:0);
@@ -288,17 +288,19 @@ function clearHotSoft(){stage.querySelectorAll(".node").forEach(g=>g.classList.r
 function clearHot(){clearHotSoft();stage.querySelectorAll(".node").forEach(g=>g.classList.remove("playing"));}
 
 const IMP={new:"New in this PR",chg:"Modified",ctx:"Unchanged"};
+// impact reaches class attributes: only the three known values are ever used
+function impOf(x){return Object.prototype.hasOwnProperty.call(IMP,x)?x:"ctx";}
 function showDock(n){let ba="";if(n.detail.before||n.detail.after)ba=`<div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:10px"><div style="background:var(--ctx-bg);border-radius:9px;padding:9px 12px;font-size:12.5px"><span style="font-family:var(--mono);font-size:9px;text-transform:uppercase;color:var(--ink-3);font-weight:700;display:block;margin-bottom:3px">Before</span>${escg(n.detail.before||"—")}</div><div style="background:var(--new-bg);border-radius:9px;padding:9px 12px;font-size:12.5px"><span style="font-family:var(--mono);font-size:9px;text-transform:uppercase;color:var(--new-ink);font-weight:700;display:block;margin-bottom:3px">After</span>${escg(n.detail.after||"—")}</div></div>`;
   const sym=n.sym?`<span class="sym">${escg(n.sym)}</span>`:"";
   const zb=n.drill?`<button class="zbtn" id="zbtn">Zoom into its parts →</button>`:(n.code?`<button class="zbtn" id="zbtn">See the code (L4) →</button>`:"");
-  detailDock.innerHTML=`<div class="card"><div class="top"><span class="nm">${escg(n.label.join(" "))}</span><span class="badge ${n.impact}">${IMP[n.impact]}</span>${sym}</div><p class="blurb">${escg(n.detail.text)}</p>${ba}${zb}</div>`;
+  detailDock.innerHTML=`<div class="card"><div class="top"><span class="nm">${escg(n.label.join(" "))}</span><span class="badge ${impOf(n.impact)}">${IMP[impOf(n.impact)]}</span>${sym}</div><p class="blurb">${escg(n.detail.text)}</p>${ba}${zb}</div>`;
   const b=detailDock.querySelector("#zbtn");if(b)b.onclick=()=>{if(n.drill)navTo({t:"scene",id:n.drill});else navTo({t:"code",comp:n});};
 }
 
 function renderCode(comp){
   const f=comp.file||"";const diff=DIFFS[f];const ctx=CTXCODE[comp.id];
   let ba="";if(comp.detail.before||comp.detail.after)ba=`<div class="ba"><div class="box b"><span class="k">Before</span>${escg(comp.detail.before||"—")}</div><div class="box a"><span class="k">After</span>${escg(comp.detail.after||"—")}</div></div>`;
-  const head=`<div class="code-head"><div class="top"><span class="nm">${escg(comp.label.join(" "))}</span><span class="badge ${comp.impact}">${IMP[comp.impact]}</span><span class="sym">${escg(comp.sym||"")}</span><span class="file">${escg(f)}</span></div><p class="why">${escg(comp.detail.text)}</p>${ba}</div>`;
+  const head=`<div class="code-head"><div class="top"><span class="nm">${escg(comp.label.join(" "))}</span><span class="badge ${impOf(comp.impact)}">${IMP[impOf(comp.impact)]}</span><span class="sym">${escg(comp.sym||"")}</span><span class="file">${escg(f)}</span></div><p class="why">${escg(comp.detail.text)}</p>${ba}</div>`;
   let body;
   if(diff){body=`<div class="difflegend"><span class="del">− before</span> · <span class="add">+ after</span> — the real diff</div><div class="codebox" id="cbox"><pre>${renderDiff(diff,comp.anchor)}</pre></div>`;}
   else if(ctx){body=`<div class="ctxnote">This file isn't changed by the PR — it's existing code the change relies on, shown for context.</div><div class="codebox"><pre>${renderPlain(ctx)}</pre></div>`;}
@@ -309,7 +311,7 @@ function renderCode(comp){
 function renderDiff(text,anchor){const lines=text.split("\n");let out="",f=false;for(const ln of lines){let cls="ln";if(/^diff --git|^index |^--- |^\+\+\+ /.test(ln))cls+=" meta";else if(/^@@/.test(ln))cls+=" hunk";else if(/^\+/.test(ln))cls+=" add";else if(/^-/.test(ln))cls+=" del";if(!f&&anchor&&ln.indexOf(anchor)>=0){cls+=" focus";f=true;}out+=`<span class="${cls}">${escg(ln||" ")}</span>`;}return out;}
 function renderPlain(text){return text.split("\n").map(l=>`<span class="ln">${escg(l||" ")}</span>`).join("");}
 
-function play(){const v=topView();if(v.t!=="scene")return;const s=SCENES[v.id];if(!s.play.length)return;if(cur.phase!=="after")setPhase("after");stopPlay();selId=null;playBtn.classList.add("busy");playBtn.textContent="● Playing…";const seq=s.play;let i=0;const step=()=>{clearHot();const id=seq[i];const g=stage.querySelector(`.node[data-id="${id}"]`);stage.querySelectorAll(".node").forEach(x=>x.classList.add("cool"));if(g){g.classList.remove("cool");g.classList.add("playing");}if(i>0){const pe=[...stage.querySelectorAll(".edge")].find(p=>p.dataset.from===seq[i-1]&&p.dataset.to===id);if(pe){pe.classList.remove("cool");pe.classList.add("hot");pe.setAttribute("marker-end","url(#arh)");}}cap.innerHTML=`<span class="step">${i+1}/${seq.length}</span>${escg(s.caps[id]||"")}`;i++;if(i<seq.length)playTimer=setTimeout(step,1200);else playTimer=setTimeout(()=>{stopPlay();cap.textContent="";clearHot();},1700);};step();}
+function play(){const v=topView();if(v.t!=="scene")return;const s=SCENES[v.id];if(!s.play.length)return;if(cur.phase!=="after")setPhase("after");stopPlay();selId=null;playBtn.classList.add("busy");playBtn.textContent="● Playing…";const seq=s.play;let i=0;const step=()=>{clearHot();const id=seq[i];const g=[...stage.querySelectorAll(".node")].find(x=>x.dataset.id===id);stage.querySelectorAll(".node").forEach(x=>x.classList.add("cool"));if(g){g.classList.remove("cool");g.classList.add("playing");}if(i>0){const pe=[...stage.querySelectorAll(".edge")].find(p=>p.dataset.from===seq[i-1]&&p.dataset.to===id);if(pe){pe.classList.remove("cool");pe.classList.add("hot");pe.setAttribute("marker-end","url(#arh)");}}cap.innerHTML=`<span class="step">${i+1}/${seq.length}</span>${escg(s.caps[id]||"")}`;i++;if(i<seq.length)playTimer=setTimeout(step,1200);else playTimer=setTimeout(()=>{stopPlay();cap.textContent="";clearHot();},1700);};step();}
 function stopPlay(){if(playTimer){clearTimeout(playTimer);playTimer=null;}playBtn.classList.remove("busy");playBtn.textContent="▶ Play";}
 
 function setPhase(p){cur.phase=p;phaseSw.classList.toggle("after",p==="after");phaseSw.setAttribute("aria-checked",p==="after");const v=topView();if(v.t==="scene")renderScene(v.id);}
@@ -321,9 +323,11 @@ zoomOut.addEventListener("click",()=>{if(PATH.length>1)popTo(PATH.length-2);});
 /* ---- approval quiz: exam mode, one question at a time, must get ALL correct ---- */
 const explorer=document.getElementById("explorer"),quizEntry=document.getElementById("quizEntry"),quizRun=document.getElementById("quizRun"),quizResult=document.getElementById("quizResult");
 let QZ=[],qidx=0,answers=[];
+if(!QUIZ.length){quizEntry.innerHTML='<p class="cap">No question survived the answer check for this PR, so there is no approval quiz. Review the diagram and the diff yourself, and record the real approval in GitHub.</p>';}
 function scrollTop(){try{window.scrollTo(0,0);}catch(e){}}
 function shuffle(a){a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));const t=a[i];a[i]=a[j];a[j]=t;}return a;}
 function startQuiz(){
+  if(!QUIZ.length)return; // nothing verified: there is no quiz to run
   QZ=shuffle(QUIZ).map(q=>({q:q.q,difficulty:q.difficulty,explanation:q.explanation,options:shuffle(q.options.map((t,i)=>({text:t,correct:i===q.answer_index})))}));
   qidx=0;answers=new Array(QZ.length).fill(-1);
   explorer.style.display="none";quizEntry.style.display="none";quizResult.style.display="none";quizResult.innerHTML="";quizRun.style.display="block";
@@ -353,6 +357,6 @@ function backToDiagram(){
   quizResult.style.display="none";quizResult.innerHTML="";quizRun.style.display="none";quizEntry.style.display="block";explorer.style.display="";
   PATH=[{t:"scene",id:"context"}];selId=null;render();scrollTop();
 }
-document.getElementById("startBtn").onclick=startQuiz;
+{const sb=document.getElementById("startBtn");if(sb)sb.onclick=startQuiz;}
 render();
 </script>
