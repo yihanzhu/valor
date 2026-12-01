@@ -90,7 +90,7 @@ resolve_newer_release() {
             || return 0
         # The tag may have been moved since ls-remote: what was fetched must be the
         # commit that was advertised, or the ancestry test would judge the wrong one.
-        fetched="$(git -C "$repo_dir" rev-parse --verify --quiet "FETCH_HEAD^{commit}")" || return 0
+        fetched="$(git -C "$repo_dir" rev-parse --verify --quiet "FETCH_HEAD^{commit}" 2>/dev/null)" || return 0
         if [ "$fetched" != "$tag_sha" ]; then
             [ "$quiet" = quiet ] || echo "Ignoring release tag $tag: it changed while it was being checked." >&2
             continue
