@@ -161,38 +161,57 @@ def test_collect_titles_claude_code_sessions_end_to_end(tmp_path, monkeypatch):
     assert rec["query_preview"].startswith("write the weekly summary")
 
 
-def test_a_tool_result_quoting_the_cursor_marker_does_not_replace_the_real_prompt(tmp_path):
-    f = tmp_path / "s.jsonl"
-    _write_jsonl(f, [
-        _user("the real first prompt"),
+def test_records_quoting_the_cursor_marker_do_not_replace_the_real_prompt(tmp_path):
+    quoted = [
         _user([{"type": "tool_result", "tool_use_id": "t", "content": "<user_query>old task</user_query>"}]),
-    ])
-    assert _extract_query_jsonl(f) == "the real first prompt"
+        {"type": "progress", "data": {"note": "<user_query>stale</user_query>"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": "<user_query>x</user_query>"}},
+    ]
+    for first in (True, False):
+        f = tmp_path / f"s{first}.jsonl"
+        _write_jsonl(f, (quoted + [_user("the real first prompt")]) if first else ([_user("the real first prompt")] + quoted))
+        assert _extract_query_jsonl(f) == "the real first prompt"
 
 
 def test_typed_text_next_to_a_reminder_block_is_kept(tmp_path):
     f = tmp_path / "s.jsonl"
-    _write_jsonl(f, [
+    for i, first in enumerate((
         _user("<system-reminder>be careful</system-reminder>\nfix sync"),
         _user([{"type": "text", "text": "<system-reminder>x</system-reminder>"}, {"type": "text", "text": "fix sync"}]),
-        _user("thanks"),
-    ])
-    assert _extract_query_jsonl(f) == "fix sync"
+    )):
+        f = tmp_path / f"s{i}.jsonl"
+        _write_jsonl(f, [first, _user("thanks")])
+        assert _extract_query_jsonl(f) == "fix sync"
 
 
-def test_a_huge_or_absurd_line_is_skipped_not_decoded(tmp_path):
+def test_text_typed_about_a_tag_is_kept(tmp_path):
+    f = tmp_path / "s.jsonl"
+    _write_jsonl(f, [_user("Explain why <system-reminder>the failing assertion</system-reminder> appears")])
+    assert _extract_query_jsonl(f) == "Explain why <system-reminder>the failing assertion</system-reminder> appears"
+
+
+def test_an_absurd_integer_line_is_skipped_and_spacing_does_not_matter(tmp_path):
     f = tmp_path / "s.jsonl"
     f.write_text(
-        _json.dumps(_user("x" * 2_000_000)) + "\n"
-        + '{"type": "user", "message": {"content": ' + "9" * 5000 + "}}\n"
-        + _json.dumps(_user("the real prompt")) + "\n")
-    assert _extract_query_jsonl(f) == "the real prompt"
+        '{"type": "user", "message": {"role": "user", "content": ' + "9" * 5000 + "}}\n"
+        '{"type":  "user", "message": {"role": "user", "content": "spaced prompt"}}\n')
+    assert _extract_query_jsonl(f) == "spaced prompt"
+
+
+def test_a_first_prompt_carrying_a_big_image_is_still_the_title(tmp_path):
+    f = tmp_path / "s.jsonl"
+    _write_jsonl(f, [
+        _user([{"type": "image", "source": {"data": "A" * 1_500_000}}, {"type": "text", "text": "Explain this screenshot"}]),
+        _user("thanks"),
+    ])
+    assert _extract_query_jsonl(f) == "Explain this screenshot"
 
 
 def test_a_user_record_whose_message_role_is_not_user_is_ignored(tmp_path):
     f = tmp_path / "s.jsonl"
     _write_jsonl(f, [
         {"type": "user", "message": {"role": "assistant", "content": "model text"}},
+        {"type": "user", "message": {"content": "no role"}},
         _user("the real prompt"),
     ])
     assert _extract_query_jsonl(f) == "the real prompt"

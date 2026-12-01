@@ -79,10 +79,10 @@ def _collect_files(transcripts_dir: Path, cutoff: datetime) -> list[Path]:
 # Claude Code wraps non-prompt text in these tags (slash-command echoes, hook
 # output, reminders). A session title must come from what the user typed.
 _CLAUDE_WRAPPER_RE = re.compile(
-    r"<(system-reminder|local-command-[a-z]+|command-[a-z]+|ide_[a-z_]+)>.*?</\1>", re.DOTALL)
+    r"\A\s*<(system-reminder|local-command-[a-z]+|command-[a-z]+|ide_[a-z_]+)>.*?</\1>", re.DOTALL)
+_CLAUDE_USER_TYPE_RE = re.compile(r'"type"\s*:\s*"user"')
 _CLAUDE_NON_PROMPT_PREFIXES = ("<command-", "<local-command", "<system-reminder>", "<ide_",
                                "Caveat:", "[Request interrupted")
-_MAX_CLAUDE_LINE_CHARS = 1_000_000  # a pasted image/tool dump is never the prompt; do not decode it
 
 
 def _is_claude_record(obj: object) -> bool:
@@ -101,7 +101,7 @@ def _claude_user_text(obj: object) -> str | None:
     if obj.get("isMeta") or obj.get("isSidechain"):
         return None
     message = obj["message"]
-    if message.get("role", "user") != "user":
+    if message.get("role") != "user":
         return None
     content = message.get("content")
     if isinstance(content, list):
@@ -111,7 +111,13 @@ def _claude_user_text(obj: object) -> str | None:
         )
     if not isinstance(content, str):
         return None
-    text = _CLAUDE_WRAPPER_RE.sub(" ", content).strip()
+    text = content
+    while True:  # leading wrapper blocks only: text the user typed ABOUT a tag is theirs
+        stripped = _CLAUDE_WRAPPER_RE.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    text = text.strip()
     if not text or text.startswith(_CLAUDE_NON_PROMPT_PREFIXES):
         return None
     return text
@@ -129,16 +135,16 @@ def _extract_query_jsonl(path: Path) -> str | None:
             line = line.strip()
             if not line:
                 continue
-            claude_shaped = '"type": "user"' in line or '"type":"user"' in line
-            if claude_shaped and len(line) > _MAX_CLAUDE_LINE_CHARS:
-                continue
+            claude_shaped = bool(_CLAUDE_USER_TYPE_RE.search(line))
             if "<user_query>" not in line and not claude_shaped:
                 continue
             try:
                 obj = json.loads(line)
             except ValueError:  # includes JSONDecodeError and absurd integers
                 continue
-            if _is_claude_record(obj):
+            if isinstance(obj, dict) and "type" in obj:
+                # Claude Code record family (user, assistant, progress, ...): never
+                # searched for the Cursor marker, whatever it quotes.
                 text = _claude_user_text(obj)
                 if text:
                     return text
