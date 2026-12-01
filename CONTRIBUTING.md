@@ -46,8 +46,12 @@ neutral placeholders (`example.com`, `Alex`/`Sam`, `PROJ-42`). A scanner
 2. **CI** — un-bypassable backstops, required to merge. The `hygiene` job
    re-scans tracked files; `hygiene-pr` scans the PR title and description
    (which live on GitHub, not in git). Both read the `HYGIENE_DENYLIST` repo
-   secret (Settings → Secrets and variables → Actions); generic rules
-   (non-placeholder emails) run even without it.
+   secret (Settings → Secrets and variables → Actions; Dependabot has its own
+   copy under Dependabot secrets) and run with `--require-denylist`, so a run
+   with no terms fails rather than passing on the built-in generic rules
+   (non-placeholder emails) alone. Pull requests from forks cannot read the
+   secret: a maintainer reviews them, then opens a new pull request from a reviewed
+   branch in this repository, so the checks run with the secret.
 
 If a flagged string is a legitimate placeholder/fixture, add a `hygiene:ignore`
 comment on that line. Do not bypass the hook with `--no-verify` for real terms.
