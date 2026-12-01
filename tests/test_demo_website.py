@@ -184,8 +184,11 @@ def test_content_hash_ignores_line_endings(tmp_path, monkeypatch):
     fake = tmp_path / "repo"
     (fake / "commands").mkdir(parents=True)
     (fake / "rules").mkdir()
-    (fake / "commands" / "briefing.md").write_bytes((REPO / "commands" / "briefing.md").read_bytes().replace(b"\n", b"\r\n"))
-    (fake / "rules" / "valor-agent.md").write_bytes((REPO / "rules" / "valor-agent.md").read_bytes().replace(b"\n", b"\r\n"))
+    def crlf(path):
+        return path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+    (fake / "commands" / "briefing.md").write_bytes(crlf(REPO / "commands" / "briefing.md"))
+    (fake / "rules" / "valor-agent.md").write_bytes(crlf(REPO / "rules" / "valor-agent.md"))
     monkeypatch.setattr(bt, "REPO", fake)
     assert bt.content_hash("/valor-briefing") == base
 
@@ -528,6 +531,21 @@ def test_the_landing_excerpt_shows_the_captures_whole_confirmation_line_and_no_p
     line = next(ln for ln in capture.splitlines() if ln.startswith("**Needs confirmation:**"))
     paragraph = next(p for p in re.findall(r"<p>(.*?)</p>", block, re.S) if "<strong>Needs confirmation:" in p)
     visible = htmllib.unescape(re.sub(r"<[^>]+>", "", paragraph))
-    assert visible == line.replace("**", "")  # the whole line, label and sentence, verbatim
+    expected = re.sub(r"(\*{1,2})(\S(?:.*?\S)?)\1", r"\2", line)  # emphasis marks only
+    assert visible == expected  # the whole line, label and sentence
     footnote = re.search(r'<p class="footnote">(.*?)</p>', block, re.S).group(1)
     assert footnote == "Recorded output from the demo profile."  # no version or date on the page
+
+
+def test_code_spans_keep_their_asterisks_and_the_start_marker_needs_a_boundary():
+    bt = _builder("bt6")
+    entries = [{"id": "c", "command": "/valor-x",
+                "output": "### Files\n- touches `src/*.py` and `tests/*.py` *(both)*"}]
+    spec = {"capture": "c", "blocks": [("Files", "list", ["touches `src/*.py` and `tests/*.py` *(both)*"])],
+            "footnote": "f"}
+    out = bt.render_excerpt("x", spec, entries)
+    assert "<code>src/*.py</code>" in out and "<code>tests/*.py</code>" in out and "(both)" in out
+    assert "*(both)*" not in out
+    page = (SITE / "index.html").read_text().replace("excerpt:hero-briefing:start", "excerpt:hero-briefing:started", 1)
+    with pytest.raises(SystemExit):
+        bt.apply_excerpts(page, bt.build()["entries"])

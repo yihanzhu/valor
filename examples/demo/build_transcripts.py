@@ -234,14 +234,27 @@ def _heading_text(line: str) -> str | None:
     return m.group(1) if m else None
 
 
+_CODE_SPAN_RE = re.compile(r"(`[^`]*`)")
+
+
 def _unemph(text: str) -> str:
-    """Drop markdown emphasis pairs (*x*, **x**) for display. Literal * or _ stay."""
-    return re.sub(r"(\*{1,2})(\S(?:.*?\S)?)\1", r"\2", text)
+    """Drop markdown emphasis pairs (*x*, **x**) for display. Literal * or _ stay,
+    and a `code span` is left alone (so `src/*.py` and `tests/*.py` keep their stars)."""
+    parts = _CODE_SPAN_RE.split(text)
+    return "".join(
+        p if i % 2 else re.sub(r"(\*{1,2})(\S(?:.*?\S)?)\1", r"\2", p) for i, p in enumerate(parts))
 
 
 def _inline(text: str) -> str:
-    parts = _CODE_RE.split(html.escape(text, quote=False))
-    return "".join(f"<code>{p}</code>" if i % 2 else p for i, p in enumerate(parts))
+    """Escape, and wrap ids/times/paths and `code spans` in <code>."""
+    out = []
+    for i, seg in enumerate(_CODE_SPAN_RE.split(text)):
+        if i % 2:  # `code span`: shown as code, backticks dropped, content untouched
+            out.append(f"<code>{html.escape(seg[1:-1], quote=False)}</code>")
+            continue
+        parts = _CODE_RE.split(html.escape(seg, quote=False))
+        out.append("".join(f"<code>{p}</code>" if j % 2 else p for j, p in enumerate(parts)))
+    return "".join(out)
 
 
 def _inline_bold(text: str) -> str:
@@ -287,13 +300,13 @@ def render_excerpt(name: str, spec: dict, entries: list[dict]) -> str:
 def apply_excerpts(index_text: str, entries: list[dict]) -> str:
     """Rewrite each `<!-- excerpt:NAME:start --> ... <!-- excerpt:NAME:end -->` block."""
     for name, spec in EXCERPTS.items():
-        starts = len(re.findall(rf"<!-- excerpt:{re.escape(name)}:start[^>]*-->", index_text))
+        starts = len(re.findall(rf"<!-- excerpt:{re.escape(name)}:start(?=[\s>])[^>]*-->", index_text))
         ends = index_text.count(f"<!-- excerpt:{name}:end -->")
         if starts != 1 or ends != 1:
             sys.exit(f"website/index.html must have exactly one start and one end marker for "
                      f"{name!r} (found {starts} and {ends})")
         pattern = re.compile(
-            rf"(<!-- excerpt:{re.escape(name)}:start[^>]*-->\n)(.*?)(?:\s*)(<!-- excerpt:{re.escape(name)}:end -->)", re.S)
+            rf"(<!-- excerpt:{re.escape(name)}:start(?=[\s>])[^>]*-->\n)(.*?)(?:\s*)(<!-- excerpt:{re.escape(name)}:end -->)", re.S)
         if not pattern.search(index_text):
             sys.exit(f"website/index.html: the {name!r} end marker comes before its start marker")
         body = render_excerpt(name, spec, entries)
