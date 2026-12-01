@@ -16,7 +16,7 @@ from pathlib import Path
 
 USER_QUERY_RE = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
 
-_MAX_JSONL_SCAN_LINES = 50
+_MAX_JSONL_SCAN_LINES = 200  # Claude Code files open with several non-message lines
 _MAX_TXT_READ_BYTES = 50 * 1024
 
 
@@ -76,22 +76,60 @@ def _collect_files(transcripts_dir: Path, cutoff: datetime) -> list[Path]:
     return files
 
 
+# Claude Code wraps non-prompt text in these (slash-command echoes, hook output,
+# reminders); a session title must come from what the user actually typed.
+_CLAUDE_NON_PROMPT_PREFIXES = (
+    "<command-name>", "<command-message>", "<command-args>", "<local-command",
+    "<system-reminder>", "<ide_", "Caveat:", "[Request interrupted",
+)
+
+
+def _claude_user_text(obj: object) -> str | None:
+    """The user's typed text from one Claude Code transcript line, else None.
+
+    Line shape: {"type": "user", "message": {"role": "user", "content": str | [blocks]}}.
+    Tool results, meta lines and sidechain (sub-agent) lines are not the user's prompt."""
+    if not isinstance(obj, dict) or obj.get("type") != "user":
+        return None
+    if obj.get("isMeta") or obj.get("isSidechain"):
+        return None
+    message = obj.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, list):
+        content = " ".join(
+            b.get("text", "") for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
+    if not isinstance(content, str):
+        return None
+    text = content.strip()
+    if not text or text.startswith(_CLAUDE_NON_PROMPT_PREFIXES):
+        return None
+    return text
+
+
 def _extract_query_jsonl(path: Path) -> str | None:
+    """Cursor: the <user_query> block. Claude Code: the first real user message.
+    A Cursor marker, when present, wins (as before)."""
+    claude_text: str | None = None
     with open(path, encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
             if i >= _MAX_JSONL_SCAN_LINES:
                 break
             line = line.strip()
-            if not line or "<user_query>" not in line:
+            if not line:
                 continue
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            found = _search_for_query(obj)
-            if found:
-                return found
-    return None
+            if "<user_query>" in line:
+                found = _search_for_query(obj)
+                if found:
+                    return found
+            if claude_text is None:
+                claude_text = _claude_user_text(obj)
+    return claude_text
 
 
 def _search_for_query(obj: object) -> str | None:
