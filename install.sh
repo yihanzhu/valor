@@ -46,23 +46,41 @@ VALOR_CLONE_DIR="$VALOR_HOME/repo"
 # The semver-aware "which tag is latest / is it newer" logic lives in the pure,
 # tested scripts/latest_release_tag.py; here we just query origin and format the
 # message. Offline, no release tagged yet, and already-current all degrade to a
-# clean no-op -- nothing is ever fetched, checked out, or re-installed.
+# clean no-op -- nothing is ever checked out or re-installed. Only a tag whose
+# commit is on origin/main is offered: main is the branch that PRs and checks
+# gate, so a tag pushed on any other commit never reaches users.
 
-# Print origin's latest release tag IF it is strictly newer than the version
-# installed in repo $1; otherwise print nothing. Never fetches, checks out, or
-# mutates anything. A missing resolver, an unreachable origin, or no-newer-release
-# all yield empty output (return 0), so callers cleanly no-op.
+# Print origin's newest release tag that is strictly newer than the version
+# installed in repo $1 AND whose commit is an ancestor of origin/main; otherwise
+# print nothing. A tag that fails the ancestry test is named on stderr and the
+# next newest is tried. It fetches refs and objects into the repo's .git (origin's
+# main, and the tag into FETCH_HEAD) but never touches the checkout, local tags
+# or branches. A missing resolver, an unreachable origin, a failed fetch (the
+# ancestry cannot be proven) or no-newer-release all yield empty output (return
+# 0), so callers cleanly no-op.
 resolve_newer_release() {
     local repo_dir="$1"
     local resolver="$SCRIPT_DIR/scripts/latest_release_tag.py"
     [ -f "$resolver" ] || return 0
-    local installed
+    local installed tags tag
     installed="$(cat "$repo_dir/VERSION" 2>/dev/null || echo "unknown")"
     # ls-remote reads origin's CURRENT tags; on failure (offline) the pipe is
-    # empty and the resolver prints nothing. `--installed` makes the resolver emit
-    # the latest tag only when it is strictly newer than $installed.
-    git -C "$repo_dir" ls-remote --tags origin 2>/dev/null \
-        | python3 "$resolver" --installed "$installed" 2>/dev/null || true
+    # empty and the resolver prints nothing. `--candidates` lists every release
+    # tag strictly newer than $installed, newest first.
+    tags="$(git -C "$repo_dir" ls-remote --tags origin 2>/dev/null \
+        | python3 "$resolver" --installed "$installed" --candidates 2>/dev/null)" || return 0
+    [ -n "$tags" ] || return 0
+    git -C "$repo_dir" fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null \
+        || return 0
+    for tag in $tags; do
+        if git -C "$repo_dir" fetch --quiet --no-tags origin "refs/tags/$tag" 2>/dev/null \
+            && git -C "$repo_dir" merge-base --is-ancestor "FETCH_HEAD^{commit}" refs/remotes/origin/main 2>/dev/null; then
+            echo "$tag"
+            return 0
+        fi
+        echo "Ignoring release tag $tag: its commit is not on origin/main (or could not be checked)." >&2
+    done
+    return 0
 }
 
 # Print manual update + pin instructions for a newer release $2 (installed $3, in

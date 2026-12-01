@@ -142,3 +142,11 @@ def test_cli_installed_up_to_date_is_silent_noop():
     res = _run("v0.16.0\n", "--installed", "0.16.0")
     assert res.returncode == 0
     assert res.stdout.strip() == ""
+
+
+def test_candidates_lists_every_newer_release_tag_newest_first():
+    lines = ["a\trefs/tags/v1.2.0", "b\trefs/tags/v1.10.0", "c\trefs/tags/v1.9.0", "d\trefs/tags/v1.3.0-rc.1",
+             "e\trefs/tags/v1.10.0^{}", "f\trefs/tags/v0.9.0", "g\trefs/tags/not-a-release"]
+    assert lrt.release_tags_newer_than("1.2.0", lines) == ["v1.10.0", "v1.9.0"]
+    assert lrt.release_tags_newer_than("unknown", lines) == ["v1.10.0", "v1.9.0", "v1.2.0", "v0.9.0"]
+    assert lrt.release_tags_newer_than("2.0.0", lines) == []
