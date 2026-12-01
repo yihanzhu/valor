@@ -67,15 +67,15 @@ resolve_newer_release() {
     # ls-remote reads origin's CURRENT tags; on failure (offline) the pipe is
     # empty and the resolver prints nothing. `--candidates` lists every release
     # tag strictly newer than $installed, newest first.
-    local remote_tags main_sha tag_sha
-    remote_tags="$(git -C "$repo_dir" ls-remote --tags origin 2>/dev/null)" || return 0
+    local remote_tags main_sha tag_sha fetched rc
+    local net=(-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20)
+    remote_tags="$(git -C "$repo_dir" "${net[@]}" ls-remote --tags origin 2>/dev/null)" || return 0
     tags="$(printf '%s\n' "$remote_tags" \
         | python3 "$resolver" --installed "$installed" --candidates 2>/dev/null)" || return 0
     [ -n "$tags" ] || return 0
     # Transfers get a deadline (a stalled remote must not hang an agent-triggered
     # check); --refmap= ignores any remote.origin.fetch mapping, so nothing is
     # written outside the one ref (or FETCH_HEAD) named here.
-    local net=(-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20)
     git -C "$repo_dir" "${net[@]}" fetch --quiet --no-tags --refmap= origin \
         "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null || return 0
     main_sha="$(git -C "$repo_dir" rev-parse --verify --quiet refs/remotes/origin/main^{commit})" || return 0
@@ -88,11 +88,24 @@ resolve_newer_release() {
         # A failed fetch means the ancestry cannot be proven: offer nothing at all.
         git -C "$repo_dir" "${net[@]}" fetch --quiet --no-tags --refmap= origin "refs/tags/$tag" 2>/dev/null \
             || return 0
-        if git -C "$repo_dir" merge-base --is-ancestor "${tag_sha}^{commit}" "$main_sha" 2>/dev/null; then
+        # The tag may have been moved since ls-remote: what was fetched must be the
+        # commit that was advertised, or the ancestry test would judge the wrong one.
+        fetched="$(git -C "$repo_dir" rev-parse --verify --quiet "FETCH_HEAD^{commit}")" || return 0
+        if [ "$fetched" != "$tag_sha" ]; then
+            [ "$quiet" = quiet ] || echo "Ignoring release tag $tag: it changed while it was being checked." >&2
+            continue
+        fi
+        rc=0
+        git -C "$repo_dir" merge-base --is-ancestor "$tag_sha" "$main_sha" 2>/dev/null || rc=$?
+        if [ "$rc" -eq 0 ]; then
             echo "$tag"
             return 0
         fi
-        [ "$quiet" = quiet ] || echo "Ignoring release tag $tag: its commit is not on origin/main." >&2
+        if [ "$rc" -eq 1 ]; then
+            [ "$quiet" = quiet ] || echo "Ignoring release tag $tag: its commit is not on origin/main." >&2
+        else
+            return 0   # git could not decide (e.g. missing history): offer nothing
+        fi
     done
     return 0
 }
