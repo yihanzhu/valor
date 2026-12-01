@@ -20,7 +20,9 @@ const A = args || {}
 const BASE = A.base
 const FILES = A.files || []
 const PRDESC = A.prDesc || ''
-const diffOf = p => `${BASE}/diff_by_file/${p.split('/').join('__')}.diff`
+// Same rule as assemble.py diff_filename(): percent-encode everything but A-Za-z0-9 . _ - ~
+const diffName = p => encodeURIComponent(p).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+const diffOf = p => `${BASE}/diff_by_file/${diffName(p)}.diff`
 const FULLDIFF = `${BASE}/pr_context/pr_diff.txt`
 
 const EDGE = { type:'object', additionalProperties:false,
@@ -35,7 +37,7 @@ const FILE_SCHEMA = { type:'object', additionalProperties:false,
       items:{ type:'object', additionalProperties:false, properties:{
         sym:{type:'string', description:'the real code identifier (function/class), shown only at L4'},
         label:{type:'string', description:'SHORT plain-English name of what it does (NOT the code identifier), e.g. "New endpoint", "Lock down the tools"'},
-        impact:{type:'string', description:'new | chg | ctx'},
+        impact:{type:'string', enum:['new','chg','ctx'], description:'new | chg | ctx'},
         phase:{type:'string', description:'after (only exists after the PR) or both (existed, modified)'},
         anchor:{type:'string', description:'a substring to locate the key line in the diff (e.g. "async def handle_request")'},
         text:{type:'string', description:'one plain-English sentence: what it does'},
@@ -49,19 +51,19 @@ const GRAPH_SCHEMA = { type:'object', additionalProperties:false,
     subtitle:{type:'string', description:'one plain-English sentence describing the PR for a cold reviewer'},
     context:{ type:'object', additionalProperties:false, properties:{
       system:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, sub:{type:'string'} }, required:['id','label','sub'] },
-      actors:{ type:'array', items:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, sub:{type:'string'}, impact:{type:'string'}, phase:{type:'string'}, text:{type:'string'} }, required:['id','label','impact','phase','text'] } },
+      actors:{ type:'array', items:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, sub:{type:'string'}, impact:{type:'string', enum:['new','chg','ctx']}, phase:{type:'string'}, text:{type:'string'} }, required:['id','label','impact','phase','text'] } },
       edges:{ type:'array', items:EDGE },
     }, required:['system','actors','edges'] },
     containers:{ type:'object', additionalProperties:false, properties:{
-      items:{ type:'array', description:'3-6 internal containers (plain-English), each groups related components', items:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, sub:{type:'string'}, impact:{type:'string'}, phase:{type:'string'}, cap:{type:'string',description:'≤6-word caption for the request-flow animation'} }, required:['id','label','sub','impact','phase','cap'] } },
-      externals:{ type:'array', items:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, sub:{type:'string'}, impact:{type:'string'}, phase:{type:'string'}, text:{type:'string'} }, required:['id','label','impact','phase','text'] } },
+      items:{ type:'array', description:'3-6 internal containers (plain-English), each groups related components', items:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, sub:{type:'string'}, impact:{type:'string', enum:['new','chg','ctx']}, phase:{type:'string'}, cap:{type:'string',description:'≤6-word caption for the request-flow animation'} }, required:['id','label','sub','impact','phase','cap'] } },
+      externals:{ type:'array', items:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, sub:{type:'string'}, impact:{type:'string', enum:['new','chg','ctx']}, phase:{type:'string'}, text:{type:'string'} }, required:['id','label','impact','phase','text'] } },
       edges:{ type:'array', items:EDGE },
       play:{ type:'array', items:{type:'string'}, description:'ordered container ids = the request flowing through the system' },
     }, required:['items','externals','edges','play'] },
     components:{ type:'array', description:'one entry per container id in containers.items',
       items:{ type:'object', additionalProperties:false, properties:{
         containerId:{type:'string'},
-        nodes:{ type:'array', items:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, impact:{type:'string'}, phase:{type:'string'}, sym:{type:'string'}, anchor:{type:'string'}, file:{type:'string',description:'full repo path of the file the code lives in'}, text:{type:'string'}, before:{type:'string'}, after:{type:'string'} }, required:['id','label','impact','phase','sym','anchor','file','text','before','after'] } },
+        nodes:{ type:'array', items:{ type:'object', additionalProperties:false, properties:{ id:{type:'string'}, label:{type:'string'}, impact:{type:'string', enum:['new','chg','ctx']}, phase:{type:'string'}, sym:{type:'string'}, anchor:{type:'string'}, file:{type:'string',description:'full repo path of the file the code lives in'}, text:{type:'string'}, before:{type:'string'}, after:{type:'string'} }, required:['id','label','impact','phase','sym','anchor','file','text','before','after'] } },
         edges:{ type:'array', items:EDGE },
       }, required:['containerId','nodes','edges'] } },
   }, required:['subtitle','context','containers','components'] }

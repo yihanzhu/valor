@@ -42,15 +42,24 @@ Split the diff into per-file slices the generator/assembler expect:
 
 ```bash
 python3 - "$WORK" <<'PY'
-import re, os, sys
+import json, os, re, sys, urllib.parse
 work = sys.argv[1]
 raw = open(os.path.join(work, "pr_context", "pr_diff.txt")).read()
-for p in re.split(r"(?m)^(?=diff --git )", raw):
-    m = re.search(r"^diff --git a/\S+ b/(\S+)", p)
-    if not m:
+# Match each chunk to a path from the PR's own file list (not a regex over the
+# header, which breaks on spaces); name the file by percent-encoding the path, so
+# two paths can never share a name (a/b.py vs a__b.py).
+paths = sorted((f["path"] for f in json.load(open(os.path.join(work, "pr_meta.json")))["files"]),
+               key=len, reverse=True)
+n = 0
+for chunk in re.split(r"(?m)^(?=diff --git )", raw):
+    header = chunk.split("\n", 1)[0]
+    path = next((p for p in paths if header.endswith(" b/" + p)), None)
+    if path is None:
         continue
-    open(os.path.join(work, "diff_by_file", m.group(1).replace("/", "__") + ".diff"), "w").write(p)
-print("split ok")
+    name = urllib.parse.quote(path, safe="") + ".diff"
+    open(os.path.join(work, "diff_by_file", name), "w").write(chunk)
+    n += 1
+print("split ok:", n, "of", len(paths), "files")
 PY
 ```
 

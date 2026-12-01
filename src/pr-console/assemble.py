@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 
 COLS = {"context": 4, "container": 4, "component": 3}
 
@@ -58,11 +59,27 @@ def _label(v):
     return str(v).split("\n")
 
 
+IMPACTS = ("new", "chg", "ctx")
+
+
+def safe_impact(value, default="ctx"):
+    """The generator may return any string. Only the three known impacts reach the
+    page (the template puts it in a class attribute)."""
+    return value if value in IMPACTS else default
+
+
+def diff_filename(path):
+    """File name of a per-file diff. Percent-encoding is reversible, so two paths
+    can never share a name (a/b.py vs a__b.py, or a path with spaces). The same
+    rule is in generate.js and in commands/pr-console.md."""
+    return urllib.parse.quote(path, safe="") + ".diff"
+
+
 def norm_node(n, *, code=False):
     o = {
         "id": n["id"],
         "label": _label(n["label"]),
-        "impact": n.get("impact", "ctx"),
+        "impact": safe_impact(n.get("impact")),
         "phase": n.get("phase", "both"),
         "detail": _detail(n),
     }
@@ -84,7 +101,7 @@ def build_scenes(g):
     # ---- L1 context ----
     ctx = g["context"]
     sysn = dict(ctx["system"])
-    sysn["impact"] = sysn.get("impact", "chg")
+    sysn["impact"] = safe_impact(sysn.get("impact"), "chg")
     sysn["phase"] = "both"
     sysn["drill"] = "container"
     nodes = [norm_node(sysn)] + [norm_node(a) for a in ctx.get("actors", [])]
@@ -100,7 +117,7 @@ def build_scenes(g):
     for it in cons.get("items", []):
         nn = norm_node(it)
         nn["drill"] = "cmp_" + it["id"]
-        nn["impact"] = it.get("impact", "chg")
+        nn["impact"] = safe_impact(it.get("impact"), "chg")
         citems.append(nn)
         if it.get("cap"):
             caps[it["id"]] = it["cap"]
@@ -140,7 +157,7 @@ def collect_diffs(scenes, diffdir):
             f = n.get("file")
             if not f or f in diffs:
                 continue
-            fn = os.path.join(diffdir, f.replace("/", "__") + ".diff")
+            fn = os.path.join(diffdir, diff_filename(f))
             if os.path.exists(fn):
                 diffs[f] = open(fn, encoding="utf-8").read().rstrip("\n")
     return diffs
@@ -196,8 +213,10 @@ def main():
     number = g.get("number")
     if title:
         heading = "PR #%s — %s" % (number, title) if number else title
-        tpl = re.sub(r"<title>.*?</title>",
-                     "<title>%s</title>" % re.sub(r"[<>]", "", heading), tpl, count=1)
+        # A function replacement: a PR title may hold backslashes (\d, \1) that a
+        # replacement STRING would treat as regex escapes.
+        safe_title = "<title>%s</title>" % html.escape(heading, quote=False)
+        tpl = re.sub(r"<title>.*?</title>", lambda _m: safe_title, tpl, count=1, flags=re.S)
         tpl = set_text(tpl, "prtitle", heading)
     if g.get("subtitle"):
         tpl = set_text(tpl, "prsub", g["subtitle"].strip())
