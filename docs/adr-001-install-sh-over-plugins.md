@@ -14,9 +14,8 @@ discoverability but are explicitly positioned as commands-only.
 
 Valor's value comes from two layers:
 
-1. **Agent commands** -- the discrete commands that users invoke explicitly
-   (currently 10: briefing, pr-review, design-doc, weekly, wrapup, prep,
-   sync-prep, reflection, upward-feedback, setup).
+1. **Agent commands** -- the discrete commands in `commands/` that users invoke
+   explicitly.
 2. **Ambient coaching** -- an always-on layer that auto-triggers suggestions
    (morning/evening/Friday), classifies completed tasks, maps them to career
    competencies, generates coaching annotations, and records evidence.
