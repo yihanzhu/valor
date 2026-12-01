@@ -52,7 +52,7 @@ from unrelated repositories.
 ### 1.3 Evidence Store
 
 ```bash
-python3 ~/.valor/evidence_cli.py list --days 1
+python3 ~/.valor/evidence_cli.py list --today
 ```
 
 Use today's evidence entries to ensure nothing is missed.

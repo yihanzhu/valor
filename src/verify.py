@@ -62,8 +62,10 @@ All commands print JSON to stdout.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -198,7 +200,7 @@ def ttl_hours_for(claim_type: str, verdict: str | None = None) -> int:
 _JIRA_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]+-\d+$")
 
 
-def canonical_identifier(claim_type: str, identifier: str) -> str:
+def canonical_identifier(claim_type: str, identifier: str, *, resolve_bare: bool = True) -> str:
     """Collapse the per-type identifier variants the spec used to tolerate.
 
     The live cache proved that offering formats invites fragmentation
@@ -216,6 +218,11 @@ def canonical_identifier(claim_type: str, identifier: str) -> str:
     if claim_type == "github_pr":
         owner = _read_state().get("github_owner", "")
         repo_spec, num = _parse_pr_identifier(ident, owner)
+        if num and not repo_spec and resolve_bare:
+            # A bare number means "this repository" (that is where `gh pr view`
+            # looks it up), so key it by that repository: PR 7 of two repos must
+            # not share one verdict. Outside a GitHub checkout it stays '#N'.
+            repo_spec = _current_repo()
         if num:
             return f"{repo_spec}#{num}" if repo_spec else f"#{num}"
     elif claim_type == "jira" and _JIRA_KEY_RE.match(ident):
@@ -223,15 +230,33 @@ def canonical_identifier(claim_type: str, identifier: str) -> str:
     return ident
 
 
-def normalize_identifier(claim_type: str, identifier: str) -> str:
+@functools.lru_cache(maxsize=16)
+def _repo_of(cwd: str) -> str:
+    """'owner/repo' from the origin remote of the checkout at `cwd`, else ''."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", cwd, "config", "--get", "remote.origin.url"],
+            capture_output=True, text=True, timeout=5, check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", out)
+    return m.group(1) if m else ""
+
+
+def _current_repo() -> str:
+    return _repo_of(os.getcwd())
+
+
+def normalize_identifier(claim_type: str, identifier: str, *, resolve_bare: bool = True) -> str:
     """Stable, case-insensitive identity so the same claim accumulates across
     runs instead of forking a new counter every time the wording drifts."""
-    norm = canonical_identifier(claim_type, identifier).lower()
+    norm = canonical_identifier(claim_type, identifier, resolve_bare=resolve_bare).lower()
     return f"{claim_type}|{norm}"
 
 
-def claim_hash(claim_type: str, identifier: str) -> str:
-    key = normalize_identifier(claim_type, identifier)
+def claim_hash(claim_type: str, identifier: str, *, resolve_bare: bool = True) -> str:
+    key = normalize_identifier(claim_type, identifier, resolve_bare=resolve_bare)
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
@@ -269,7 +294,8 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
     healed: list[dict] = []
     rows = [dict(r) for r in conn.execute("SELECT * FROM claim_verifications").fetchall()]
 
-    def _merge(src: dict, dst_hash: str, dst: dict | None, canonical_id: str) -> None:
+    def _merge(src: dict, dst_hash: str, dst: dict | None, canonical_id: str,
+               same_claim: bool = True) -> None:
         if dst is None:
             conn.execute(
                 "UPDATE claim_verifications SET claim_hash = ?, identifier = ? WHERE claim_hash = ?",
@@ -282,6 +308,23 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
                 dst_checked or datetime.min.replace(tzinfo=timezone.utc)) else dst
             meta = _row_metadata(dst)
             meta.update(_row_metadata(src))
+            # The raw PR state belongs with the verdict it produced (the newer row's).
+            newer_meta = _row_metadata(newer)
+            meta["pr_state"] = newer_meta.get("pr_state")
+            for k in ("dropped_by", "dropped_reason"):  # who dropped it goes with the verdict
+                if k in newer_meta:
+                    meta[k] = newer_meta[k]
+            if same_claim and newer.get("last_verdict") == "dropped":
+                # Fragments of ONE claim: a user's dismissal is never turned back into an
+                # automatic drop that `gh` could later reopen. (Not for pass 2, which only
+                # guesses that a bare '#N' and a qualified row are the same PR.)
+                for r in (src, dst):
+                    rm = _row_metadata(r) if r else {}
+                    if r and r.get("last_verdict") == "dropped" and rm.get("dropped_by", "user") != "gh":
+                        meta["dropped_by"] = rm.get("dropped_by", "user")
+                        if "dropped_reason" in rm:
+                            meta["dropped_reason"] = rm["dropped_reason"]
+                        break
             conn.execute(
                 """
                 UPDATE claim_verifications SET
@@ -302,10 +345,12 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
             conn.execute("DELETE FROM claim_verifications WHERE claim_hash = ?", (src["claim_hash"],))
         healed.append({"from": src["identifier"], "into": canonical_id})
 
-    # Pass 1: re-hash every row under current canonicalization.
+    # Pass 1: re-hash every row under current canonicalization. A legacy bare
+    # '#N' row is NOT assigned to whatever checkout happens to be current (it may
+    # belong to another repository); pass 2 handles it.
     for row in rows:
-        canonical_id = canonical_identifier(row["claim_type"], row["identifier"])
-        chash = claim_hash(row["claim_type"], row["identifier"])
+        canonical_id = canonical_identifier(row["claim_type"], row["identifier"], resolve_bare=False)
+        chash = claim_hash(row["claim_type"], row["identifier"], resolve_bare=False)
         if chash != row["claim_hash"]:
             dst = _fetch_row(conn, chash)
             _merge(row, chash, dict(dst) if dst else None, canonical_id)
@@ -316,13 +361,15 @@ def _heal_fragments(conn: sqlite3.Connection) -> list[dict]:
         "SELECT * FROM claim_verifications WHERE claim_type = 'github_pr'").fetchall()]
     bare = [r for r in rows if r["identifier"].startswith("#")]
     for row in bare:
+        if row.get("last_verdict") == "dropped":
+            continue  # a dismissal is never moved onto a guessed sibling
         suffix = row["identifier"].lower()
         qualified = [r for r in rows
                      if not r["identifier"].startswith("#")
                      and r["identifier"].lower().endswith(suffix)]
-        if len(qualified) == 1:
+        if len(qualified) == 1 and qualified[0].get("last_verdict") != "dropped":
             dst = qualified[0]
-            _merge(row, dst["claim_hash"], dst, dst["identifier"])
+            _merge(row, dst["claim_hash"], dst, dst["identifier"], same_claim=False)
 
     if healed:
         conn.commit()
@@ -439,6 +486,25 @@ def _run_gh(args: list[str]) -> dict | None:
         return None
 
 
+_EXPECT_STATES = ("merged", "closed", "open")
+
+
+def _norm_expect(expect_state: str | None) -> str | None:
+    """Normalised expected PR state, or None. Anything else is an error: a typo
+    must not silently turn into the default check."""
+    want = (expect_state or "").strip().lower()
+    if not want:
+        return None
+    if want not in _EXPECT_STATES:
+        raise ValueError(f"invalid expect_state '{expect_state}' (choose from: {', '.join(_EXPECT_STATES)})")
+    return want
+
+
+def _verdict_for_expectation(pr_state: str, want: str) -> str:
+    """The per-request answer, judged from the PR's raw state (never cached)."""
+    return "resolved" if (pr_state or "").upper() == want.upper() else "unresolved"
+
+
 def check_github_pr(identifier: str, expect_state: str | None = None) -> dict:
     """Resolve a GitHub PR claim via `gh`.
 
@@ -464,8 +530,9 @@ def check_github_pr(identifier: str, expect_state: str | None = None) -> dict:
 
     state = (data.get("state") or "").upper()  # OPEN | MERGED | CLOSED
     detail = {"state": state, "title": data.get("title"), "url": data.get("url")}
-    if expect_state:
-        verdict = "resolved" if state == expect_state.upper() else "unresolved"
+    want = _norm_expect(expect_state)
+    if want:
+        verdict = _verdict_for_expectation(state, want)
     elif state == "MERGED":
         verdict = "resolved"
     elif state == "CLOSED":
@@ -477,7 +544,8 @@ def check_github_pr(identifier: str, expect_state: str | None = None) -> dict:
 
 
 # --- Lookup directives (MCP-backed types) --------------------------------
-def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = None) -> dict:
+def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = None,
+                     expect_state: str | None = None) -> dict:
     """What the agent should run to verify an MCP-backed claim type.
 
     When the claim was registered with a recipe (channel/recipient/keywords
@@ -529,11 +597,28 @@ def lookup_directive(claim_type: str, identifier: str, metadata: dict | None = N
             "resolved_if": "a matching doc exists",
         }
     if claim_type == "github_pr":
+        want = (expect_state or "").strip().lower()
+        repo_spec, num = _parse_pr_identifier(identifier.strip(), _read_state().get("github_owner", ""))
+        if num and not repo_spec:
+            # A legacy bare '#N' has no repository of its own. `gh pr view N` would use
+            # whatever checkout the agent happens to be in (another repo's PR N).
+            return {
+                "method": "ask_repo",
+                "query": None,
+                "tool_hint": (f"'#{num}' has no repository. Ask the user which repository it "
+                              "belongs to, then re-register it as owner/repo#N. Do not guess "
+                              "from the current checkout."),
+                "resolved_if": "n/a until the repository is known",
+            }
+        repo_arg = f" --repo {repo_spec}" if repo_spec else ""
         return {
             "method": "gh",
-            "query": f"gh pr view {identifier} --json state,mergedAt,closedAt",
+            "query": f"gh pr view {num or identifier}{repo_arg} --json state,mergedAt,closedAt",
             "tool_hint": "gh CLI (verify.py checks this automatically when gh is present)",
-            "resolved_if": "the PR is merged (closed unmerged -> dropped)",
+            "resolved_if": "the PR is merged (closed unmerged -> record dropped with --by gh)",
+            **({"asked": f"is the PR {want.upper()}? Answer that from its state, but "
+                         "record the verdict by the rule above (merged -> resolved), "
+                         "never 'resolved' just because the asked state matched"} if want else {}),
         }
     return {"method": "manual", "query": ident, "tool_hint": "no automated path", "resolved_if": "n/a"}
 
@@ -548,8 +633,14 @@ def record_result(
     increment: int = 1,
     reason: str | None = None,
     by: str = "user",
+    pr_state=None,
 ) -> dict:
     """Persist a verdict and advance the state machine. Returns the new state.
+
+    The stored verdict always has the DEFAULT meaning (merged -> resolved, closed
+    unmerged -> dropped, open -> unresolved). For a `gh` result, `pr_state` keeps
+    the PR's raw state so a request with an expected state is answered from it per
+    request. Any other writer clears it: a manual verdict says nothing about it.
 
     State machine (cumulative counters -- locked decision #3):
       resolved   -> verified=1, clear counters, stamp resolved_at, unfreeze.
@@ -574,103 +665,135 @@ def record_result(
     # double-counts (or two distinct local days collapse into one).
     today = now_dt.astimezone().date().isoformat()
     chash = claim_hash(claim_type, identifier)
+    # Store the qualified form: a bare '#N' is this checkout's repository, and the
+    # row must not be re-assigned to a different checkout by a later heal.
+    bare_input = identifier
+    identifier = canonical_identifier(claim_type, identifier)
 
     conn = get_conn()
     ensure_table(conn)
-    row = _fetch_row(conn, chash)
-    existing = dict(row) if row is not None else None
+    # One write transaction for the read AND the write: a check that fails in one
+    # session must not undo a drop another session commits in between.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if claim_type in AUTO_TYPES:
+            legacy = _fetch_row(conn, claim_hash(claim_type, bare_input, resolve_bare=False))
+            if legacy is not None and str(legacy["identifier"]).startswith("#"):
+                # A legacy bare '#N' row has no repository: update it where it is. Never
+                # re-key it to this checkout (it may belong to another repository).
+                chash, identifier = legacy["claim_hash"], legacy["identifier"]
+        row = _fetch_row(conn, chash)
+        existing = dict(row) if row is not None else None
+        if result == "unverified" and existing is not None and existing["last_verdict"] == "dropped":
+            # A drop is terminal: "I could not check" never undoes it, whoever made it
+            # (the documented next step after a failed lookup is `record --result unverified`).
+            conn.rollback()
+            conn.close()
+            kept = dict(existing)
+            kept["display"] = make_display(kept, now_dt)
+            kept["escalate_eligible"] = False
+            return kept
 
-    if existing is None:
-        miss_count = 0
-        day_count = 0
-        resolved_at = None
-        first_seen = now_iso
-        created_at = now_iso
-        last_counted_date = None
-    else:
-        miss_count = existing["miss_count"] or 0
-        day_count = existing["day_count"] or 0
-        resolved_at = existing["resolved_at"]
-        first_seen = existing["first_seen"] or now_iso
-        created_at = existing["created_at"] or now_iso
-        last_counted_date = existing["last_counted_date"]
+        if existing is None:
+            miss_count = 0
+            day_count = 0
+            resolved_at = None
+            first_seen = now_iso
+            created_at = now_iso
+            last_counted_date = None
+        else:
+            miss_count = existing["miss_count"] or 0
+            day_count = existing["day_count"] or 0
+            resolved_at = existing["resolved_at"]
+            first_seen = existing["first_seen"] or now_iso
+            created_at = existing["created_at"] or now_iso
+            last_counted_date = existing["last_counted_date"]
 
-    if result == "resolved":
-        verified = 1
-        frozen = 0
-        day_count = 0
-        miss_count = 0
-        if resolved_at is None:
-            resolved_at = now_iso
-        last_checked = now_iso
-    elif result == "dropped":
-        verified = None
-        frozen = 0
-        if resolved_at is None:
-            resolved_at = now_iso
-        last_checked = now_iso
-    elif result == "unresolved":
-        verified = 0
-        frozen = 0
-        # Increment at most once per calendar day so briefing+wrapup on the
-        # same day don't double-count.
-        if last_counted_date != today:
-            day_count += increment
-            miss_count += 1
-            last_counted_date = today
-        last_checked = now_iso
-    else:  # unverified -> freeze
-        verified = None
-        frozen = 1
-        # Counters untouched. last_checked NOT advanced -- the staleness clock
-        # keeps running so the next run still knows a real check is overdue.
-        last_checked = existing["last_checked"] if existing else None
+        if result == "resolved":
+            verified = 1
+            frozen = 0
+            day_count = 0
+            miss_count = 0
+            if resolved_at is None:
+                resolved_at = now_iso
+            last_checked = now_iso
+        elif result == "dropped":
+            verified = None
+            frozen = 0
+            if resolved_at is None:
+                resolved_at = now_iso
+            last_checked = now_iso
+        elif result == "unresolved":
+            verified = 0
+            frozen = 0
+            # Increment at most once per calendar day so briefing+wrapup on the
+            # same day don't double-count.
+            if last_counted_date != today:
+                day_count += increment
+                miss_count += 1
+                last_counted_date = today
+            last_checked = now_iso
+        else:  # unverified -> freeze
+            verified = None
+            frozen = 1
+            # Counters untouched. last_checked NOT advanced -- the staleness clock
+            # keeps running so the next run still knows a real check is overdue.
+            last_checked = existing["last_checked"] if existing else None
 
-    conn.execute(
-        """
-        INSERT INTO claim_verifications
-            (claim_hash, claim_type, identifier, verified, last_verdict,
-             last_checked, last_counted_date, miss_count, day_count, frozen,
-             resolved_at, first_seen, created_at, updated_at, metadata)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(claim_hash) DO UPDATE SET
-            identifier=excluded.identifier,
-            verified=excluded.verified,
-            last_verdict=excluded.last_verdict,
-            last_checked=excluded.last_checked,
-            last_counted_date=excluded.last_counted_date,
-            miss_count=excluded.miss_count,
-            day_count=excluded.day_count,
-            frozen=excluded.frozen,
-            resolved_at=excluded.resolved_at,
-            updated_at=excluded.updated_at
-        """,
-        (
-            chash, claim_type, identifier, verified, result,
-            last_checked, last_counted_date, miss_count, day_count, frozen,
-            resolved_at, first_seen, created_at, now_iso, "{}",
-        ),
-    )
-    if result == "dropped":
-        if (existing or {}).get("last_verdict") != "dropped":
-            # A fresh drop: carry-write shows it once (dropped_rendered_on unset).
-            _merge_metadata(conn, chash, {
-                "dropped_reason": reason, "dropped_by": by, "dropped_rendered_on": None,
-            })
-        elif reason:
-            # Re-dropping an already-dropped claim only refines the reason; it
-            # must not make carry-write render it again.
-            _merge_metadata(conn, chash, {"dropped_reason": reason})
-    conn.commit()
-    new_row = dict(_fetch_row(conn, chash))
-    conn.close()
+        conn.execute(
+            """
+            INSERT INTO claim_verifications
+                (claim_hash, claim_type, identifier, verified, last_verdict,
+                 last_checked, last_counted_date, miss_count, day_count, frozen,
+                 resolved_at, first_seen, created_at, updated_at, metadata)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(claim_hash) DO UPDATE SET
+                identifier=excluded.identifier,
+                verified=excluded.verified,
+                last_verdict=excluded.last_verdict,
+                last_checked=excluded.last_checked,
+                last_counted_date=excluded.last_counted_date,
+                miss_count=excluded.miss_count,
+                day_count=excluded.day_count,
+                frozen=excluded.frozen,
+                resolved_at=excluded.resolved_at,
+                updated_at=excluded.updated_at
+            """,
+            (
+                chash, claim_type, identifier, verified, result,
+                last_checked, last_counted_date, miss_count, day_count, frozen,
+                resolved_at, first_seen, created_at, now_iso, "{}",
+            ),
+        )
+        if claim_type in AUTO_TYPES:
+            _merge_metadata(conn, chash, {"pr_state": (pr_state or None) if by == "gh" else None})
+        if result == "dropped" and by != "gh" and (existing or {}).get("last_verdict") == "dropped":
+            # The user now owns an earlier automatic drop.
+            _merge_metadata(conn, chash, {"dropped_by": by})
+        if result == "dropped":
+            if (existing or {}).get("last_verdict") != "dropped":
+                # A fresh drop: carry-write shows it once (dropped_rendered_on unset).
+                _merge_metadata(conn, chash, {
+                    "dropped_reason": reason, "dropped_by": by, "dropped_rendered_on": None,
+                })
+            elif reason:
+                # Re-dropping an already-dropped claim only refines the reason; it
+                # must not make carry-write render it again.
+                _merge_metadata(conn, chash, {"dropped_reason": reason})
+        conn.commit()
+        new_row = dict(_fetch_row(conn, chash))
+        conn.close()
 
-    new_row["display"] = make_display(new_row, now_dt)
-    new_row["escalate_eligible"] = bool(
-        new_row["last_verdict"] == "unresolved"
-        and (new_row["miss_count"] or 0) >= escalation_threshold()
-    )
-    return new_row
+        new_row["display"] = make_display(new_row, now_dt)
+        new_row["escalate_eligible"] = bool(
+            new_row["last_verdict"] == "unresolved"
+            and (new_row["miss_count"] or 0) >= escalation_threshold()
+        )
+        return new_row
+    except BaseException:
+        conn.rollback()
+        conn.close()
+        raise
 
 
 # --- Core: check (cache-first, auto-resolve GitHub) ----------------------
@@ -707,6 +830,28 @@ def check_artifact(
         return {**base, "status": "disabled", "action": "skip", "verdict": None,
                 "display": "verification disabled"}
 
+    if claim_type in AUTO_TYPES:
+        # A legacy bare '#N' row has no repository: neither a lookup nor a verdict may
+        # be attached to it on the strength of the current checkout.
+        conn_l = get_conn()
+        ensure_table(conn_l)
+        legacy = _fetch_row(conn_l, claim_hash(claim_type, identifier, resolve_bare=False))
+        conn_l.close()
+        if legacy is not None and str(legacy["identifier"]).startswith("#"):
+            legacy = dict(legacy)
+            return {
+                **base,
+                "status": "needs_lookup",
+                "action": "perform_lookup",
+                "verdict": legacy["last_verdict"],
+                "display": make_display(legacy, _now(now)),
+                "day_count": legacy["day_count"],
+                "miss_count": legacy["miss_count"],
+                "frozen": bool(legacy["frozen"]),
+                "fresh": False,
+                "lookup": lookup_directive(claim_type, legacy["identifier"], _row_metadata(legacy)),
+            }
+
     conn = get_conn()
     ensure_table(conn)
     row = _fetch_row(conn, chash)
@@ -719,16 +864,40 @@ def check_artifact(
     ttl = ttl_hours_for(claim_type, (existing or {}).get("last_verdict"))
     base["ttl_hours"] = ttl
 
+    # The stored verdict has the DEFAULT meaning. A request with an expected PR
+    # state ("open", "closed", "merged") is answered per request from the PR's raw
+    # state kept by the last `gh` check; with no raw state to judge from, the cache
+    # cannot answer it and a live check runs.
+    want = _norm_expect(expect_state) if claim_type in AUTO_TYPES else None
+    pr_state = meta.get("pr_state") if claim_type in AUTO_TYPES else None
+    can_answer = want is None or bool(pr_state)
+
+    def answer(row: dict) -> tuple[str, str]:
+        """(verdict, display) for THIS request from a cached row."""
+        if want is None or row.get("last_verdict") == "dropped" and _row_metadata(row).get("dropped_by", "user") != "gh":
+            return row["last_verdict"], make_display(row, now_dt)
+        v = _verdict_for_expectation(pr_state, want)
+        return v, make_display({**row, "last_verdict": v}, now_dt)
+
     # A drop is the user's decision (or a PR closed unmerged), not a reading
     # that goes stale: trust it forever. Re-checking would let `gh` or a lookup
     # quietly reopen a claim the user already dismissed.
-    if existing and existing.get("last_verdict") == "dropped":
+    gh_drop_stale = False
+    if existing and existing.get("last_verdict") == "dropped" and want:
+        # A PR can be reopened: an expected-state question about an automatic drop
+        # is only answered from a recent reading.
+        last_dt = _parse_iso(existing.get("last_checked"))
+        gh_drop_stale = (_row_metadata(existing).get("dropped_by", "user") == "gh"
+                         and (last_dt is None or (now_dt - last_dt) >= timedelta(hours=ttl_hours_for(claim_type, "unresolved"))))
+    if existing and existing.get("last_verdict") == "dropped" and not gh_drop_stale and (
+            can_answer or _row_metadata(existing).get("dropped_by", "user") != "gh"):
+        verdict, display = answer(existing)
         return {
             **base,
-            "status": "dropped",
+            "status": "dropped" if verdict == "dropped" else "cached",
             "action": "trust",
-            "verdict": "dropped",
-            "display": make_display(existing, now_dt),
+            "verdict": verdict,
+            "display": display,
             "day_count": existing["day_count"],
             "miss_count": existing["miss_count"],
             "frozen": False,
@@ -737,18 +906,19 @@ def check_artifact(
 
     # Is the cached verdict still fresh?
     fresh = False
-    if existing and existing.get("last_verdict") in ("resolved", "unresolved"):
+    if existing and can_answer and existing.get("last_verdict") in ("resolved", "unresolved"):
         last_dt = _parse_iso(existing.get("last_checked"))
         if last_dt is not None and (now_dt - last_dt) < timedelta(hours=ttl):
             fresh = True
 
     if fresh:
+        verdict, display = answer(existing)
         return {
             **base,
             "status": "cached",
             "action": "trust",
-            "verdict": existing["last_verdict"],
-            "display": make_display(existing, now_dt),
+            "verdict": verdict,
+            "display": display,
             "day_count": existing["day_count"],
             "miss_count": existing["miss_count"],
             "frozen": bool(existing["frozen"]),
@@ -773,10 +943,33 @@ def check_artifact(
 
     # Stale / never-checked / last was unverified. Try to auto-resolve GitHub.
     if claim_type in AUTO_TYPES and auto:
-        gh_result = check_github_pr(identifier, expect_state=expect_state)
+        # Ask `gh` with the qualified identifier (so a GH_REPO override cannot
+        # point a bare number at another repository), record the DEFAULT-meaning
+        # verdict plus the raw PR state, then answer this request from that state.
+        gh_result = check_github_pr(canonical_identifier(claim_type, identifier))
         verdict = gh_result["verdict"]
+        if verdict == "unverified" and existing and existing.get("last_verdict") == "dropped":
+            # gh could not answer: do not overwrite a recorded drop with "unverified".
+            return {
+                **base,
+                "status": "needs_lookup",
+                "action": "perform_lookup",
+                "verdict": "dropped",
+                "display": make_display(existing, now_dt),
+                "day_count": existing["day_count"],
+                "miss_count": existing["miss_count"],
+                "frozen": False,
+                "fresh": False,
+                "detail": gh_result.get("detail", {}),
+                "lookup": lookup_directive(claim_type, identifier, meta, expect_state=want),
+            }
         recorded = record_result(claim_type, identifier, verdict, now=now,
-                                 reason=gh_result["detail"].get("reason"), by="gh")
+                                 reason=gh_result["detail"].get("reason"), by="gh",
+                                 pr_state=gh_result["detail"].get("state"))
+        shown_verdict, shown_display = verdict, recorded["display"]
+        if want and verdict != "unverified" and gh_result["detail"].get("state"):
+            shown_verdict = _verdict_for_expectation(gh_result["detail"]["state"], want)
+            shown_display = make_display({**recorded, "last_verdict": shown_verdict}, now_dt)
         # Only a definitive verdict (resolved/unresolved/dropped) counts as "checked".
         # An unverified verdict means the lookup couldn't confirm anything (gh
         # missing, lookup error, no PR number); demote to a needs_lookup so the
@@ -793,14 +986,14 @@ def check_artifact(
                 "frozen": bool(recorded["frozen"]),
                 "fresh": False,
                 "detail": gh_result.get("detail", {}),
-                "lookup": lookup_directive(claim_type, identifier, meta),
+                "lookup": lookup_directive(claim_type, identifier, meta, expect_state=want),
             }
         return {
             **base,
             "status": "checked",
             "action": "checked",
-            "verdict": verdict,
-            "display": recorded["display"],
+            "verdict": shown_verdict,
+            "display": shown_display,
             "day_count": recorded["day_count"],
             "miss_count": recorded["miss_count"],
             "frozen": bool(recorded["frozen"]),
@@ -820,7 +1013,7 @@ def check_artifact(
         "miss_count": existing["miss_count"] if existing else 0,
         "frozen": bool(existing["frozen"]) if existing else False,
         "fresh": False,
-        "lookup": lookup_directive(claim_type, identifier, meta),
+        "lookup": lookup_directive(claim_type, identifier, meta, expect_state=want),
     }
 
 
@@ -914,7 +1107,10 @@ def register_claim(
     canonical = canonical_identifier(claim_type, identifier)
 
     if claim_type == "github_pr":
-        repo_spec, num = _parse_pr_identifier(canonical, _read_state().get("github_owner", ""))
+        # Parse what the caller TYPED: a bare number is refused even when the
+        # current checkout would let canonical_identifier resolve it.
+        repo_spec, num = _parse_pr_identifier(re.sub(r"\s+", " ", identifier.strip()),
+                                              _read_state().get("github_owner", ""))
         if not num or not repo_spec:
             raise ValueError(
                 "github_pr claims must use 'owner/repo#N' (a bare PR number forks "
@@ -1003,7 +1199,7 @@ def _bucket_open_claims(
         meta = _row_metadata(row)
         entry = {
             "claim_type": row["claim_type"],
-            "identifier": canonical_identifier(row["claim_type"], row["identifier"]),
+            "identifier": canonical_identifier(row["claim_type"], row["identifier"], resolve_bare=False),
             "verdict": row["last_verdict"],
             "display": make_display(row, now_dt),
             "day_count": row["day_count"] or 0,
@@ -1045,6 +1241,13 @@ def reconcile(*, auto: bool = True, now: datetime | None = None) -> dict:
     With auto=True, stale github_pr claims are checked via `gh` inline.
     """
     now_dt = _now(now)
+    if not verification_enabled():
+        # Switched off: no healing, no surfacing bookkeeping, no `gh` calls.
+        return {
+            "generated_at": now_dt.isoformat(), "enabled": False, "healed": [],
+            "fresh": [], "stale_needs_check": [], "unverifiable": [],
+            "summary": {"fresh": 0, "stale_needs_check": 0, "unverifiable": 0, "healed": 0},
+        }
     conn = get_conn()
     ensure_table(conn)
     healed = _heal_fragments(conn)
@@ -1055,7 +1258,10 @@ def reconcile(*, auto: bool = True, now: datetime | None = None) -> dict:
     if auto:
         still_stale = []
         for entry in buckets["stale_needs_check"]:
-            if entry["claim_type"] != "github_pr" or not gh_available():
+            if entry["claim_type"] != "github_pr" or not gh_available() \
+                    or entry["identifier"].startswith("#"):
+                # (A legacy bare '#N' row has no repository of its own: leave it to
+                # the agent instead of guessing the current checkout's.)
                 still_stale.append(entry)
                 continue
             gh_result = check_github_pr(entry["identifier"])
@@ -1065,7 +1271,8 @@ def reconcile(*, auto: bool = True, now: datetime | None = None) -> dict:
                 still_stale.append(entry)
                 continue
             recorded = record_result("github_pr", entry["identifier"], verdict, now=now_dt,
-                                     reason=gh_result["detail"].get("reason"), by="gh")
+                                     reason=gh_result["detail"].get("reason"), by="gh",
+                                     pr_state=gh_result["detail"].get("state"))
             buckets["fresh"].append({
                 "claim_type": "github_pr",
                 "identifier": entry["identifier"],
@@ -1279,9 +1486,12 @@ def context_claims_summary(*, now: datetime | None = None, cap: int = 8) -> dict
             "display": entry["display"],
         }
         if "lookup" in entry:
+            lk = entry["lookup"]
             slim["lookup"] = {
-                "method": entry["lookup"]["method"],
-                "query": str(entry["lookup"]["query"])[:160],
+                "method": lk["method"],
+                "query": (str(lk["query"])[:160] if lk.get("query") is not None else None),
+                "tool_hint": lk.get("tool_hint"),
+                "resolved_if": lk.get("resolved_if"),
             }
         if entry.get("parked"):
             slim["parked"] = True
@@ -1332,6 +1542,7 @@ def cmd_check(args: argparse.Namespace) -> None:
 def cmd_record(args: argparse.Namespace) -> None:
     print(json.dumps(record_result(
         args.type, args.id, args.result, now=_cli_now(args.now), reason=args.reason,
+        by=getattr(args, "by", "user"),
     ), indent=2, default=str))
 
 
@@ -1417,7 +1628,8 @@ def main() -> None:
     p_check = sub.add_parser("check", help="Check a claim (cache-first; auto-resolves GitHub)")
     p_check.add_argument("--type", required=True, choices=CLAIM_TYPES)
     p_check.add_argument("--id", required=True, help="Claim identifier (see `types`)")
-    p_check.add_argument("--expect-state", default=None,
+    p_check.add_argument("--expect-state", default=None, type=lambda v: v.strip().lower(),
+                         choices=_EXPECT_STATES,
                          help="GitHub only: require a specific state (merged|closed|open)")
     p_check.add_argument("--no-auto", action="store_true",
                          help="Do not auto-resolve via gh; always return needs_lookup")
@@ -1429,6 +1641,9 @@ def main() -> None:
     p_record.add_argument("--result", required=True, choices=VERDICTS)
     p_record.add_argument("--reason", default=None,
                           help="dropped only: why, e.g. 'not mine' or 'no longer needed'")
+    p_record.add_argument("--by", choices=("user", "gh"), default="user",
+                          help="Who established the verdict: 'user' (default) or 'gh' when a "
+                               "lookup confirmed a PR was closed unmerged")
     p_record.add_argument("--now", default=None, help="ISO timestamp override (testing)")
 
     p_get = sub.add_parser("get", help="Show a single claim's cached state")

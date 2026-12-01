@@ -55,6 +55,9 @@ def verify_db(tmp_path, monkeypatch):
         "verification": {"enabled": True, "escalation_threshold": 3, "ttl_overrides": {}},
     }))
 
+    # Deterministic: the checkout the tests run in must not decide what a bare
+    # PR number means. Tests that need a resolved repository patch this again.
+    monkeypatch.setattr(verify_module, "_current_repo", lambda: "")
     monkeypatch.setattr(verify_module, "VALOR_HOME", valor_home)
     monkeypatch.setattr(verify_module, "DB_PATH", db_path)
 
