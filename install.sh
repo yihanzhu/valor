@@ -59,7 +59,7 @@ VALOR_CLONE_DIR="$VALOR_HOME/repo"
 # ancestry cannot be proven) or no-newer-release all yield empty output (return
 # 0), so callers cleanly no-op.
 resolve_newer_release() {
-    local repo_dir="$1"
+    local repo_dir="$1" quiet="${2:-}"   # quiet=quiet: no stderr notes (the silent --auto-update)
     local resolver="$SCRIPT_DIR/scripts/latest_release_tag.py"
     [ -f "$resolver" ] || return 0
     local installed tags tag
@@ -67,18 +67,32 @@ resolve_newer_release() {
     # ls-remote reads origin's CURRENT tags; on failure (offline) the pipe is
     # empty and the resolver prints nothing. `--candidates` lists every release
     # tag strictly newer than $installed, newest first.
-    tags="$(git -C "$repo_dir" ls-remote --tags origin 2>/dev/null \
+    local remote_tags main_sha tag_sha
+    remote_tags="$(git -C "$repo_dir" ls-remote --tags origin 2>/dev/null)" || return 0
+    tags="$(printf '%s\n' "$remote_tags" \
         | python3 "$resolver" --installed "$installed" --candidates 2>/dev/null)" || return 0
     [ -n "$tags" ] || return 0
-    git -C "$repo_dir" fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null \
-        || return 0
+    # Transfers get a deadline (a stalled remote must not hang an agent-triggered
+    # check); --refmap= ignores any remote.origin.fetch mapping, so nothing is
+    # written outside the one ref (or FETCH_HEAD) named here.
+    local net=(-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20)
+    git -C "$repo_dir" "${net[@]}" fetch --quiet --no-tags --refmap= origin \
+        "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null || return 0
+    main_sha="$(git -C "$repo_dir" rev-parse --verify --quiet refs/remotes/origin/main^{commit})" || return 0
     for tag in $tags; do
-        if git -C "$repo_dir" fetch --quiet --no-tags origin "refs/tags/$tag" 2>/dev/null \
-            && git -C "$repo_dir" merge-base --is-ancestor "FETCH_HEAD^{commit}" refs/remotes/origin/main 2>/dev/null; then
+        # The commit the tag points to, from ls-remote itself (an annotated tag lists
+        # its peeled commit on a ^{} line): an immutable id, not the shared FETCH_HEAD.
+        tag_sha="$(printf '%s\n' "$remote_tags" | awk -v t="refs/tags/$tag^{}" '$2 == t {print $1}')"
+        [ -n "$tag_sha" ] || tag_sha="$(printf '%s\n' "$remote_tags" | awk -v t="refs/tags/$tag" '$2 == t {print $1}')"
+        [ -n "$tag_sha" ] || continue
+        # A failed fetch means the ancestry cannot be proven: offer nothing at all.
+        git -C "$repo_dir" "${net[@]}" fetch --quiet --no-tags --refmap= origin "refs/tags/$tag" 2>/dev/null \
+            || return 0
+        if git -C "$repo_dir" merge-base --is-ancestor "${tag_sha}^{commit}" "$main_sha" 2>/dev/null; then
             echo "$tag"
             return 0
         fi
-        echo "Ignoring release tag $tag: its commit is not on origin/main (or could not be checked)." >&2
+        [ "$quiet" = quiet ] || echo "Ignoring release tag $tag: its commit is not on origin/main." >&2
     done
     return 0
 }
@@ -226,7 +240,7 @@ while [ "$#" -gt 0 ]; do
             repo_dir="$VALOR_HOME/repo"
             if [ -d "$repo_dir/.git" ]; then
                 installed="$(cat "$repo_dir/VERSION" 2>/dev/null || echo "unknown")"
-                newer="$(resolve_newer_release "$repo_dir")"
+                newer="$(resolve_newer_release "$repo_dir" quiet)"
                 if [ -n "$newer" ]; then
                     print_update_instructions "$repo_dir" "$newer" "$installed"
                 fi

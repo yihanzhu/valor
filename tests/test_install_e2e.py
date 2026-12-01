@@ -575,15 +575,65 @@ def test_an_annotated_tag_on_main_is_offered(tag_origin, home):
     assert "v97.0.0" in _upgrade(tag_origin, home).stdout
 
 
-def test_the_check_leaves_the_checkout_and_local_tags_alone(tag_origin, home):
-    tag_origin.on_main("v98.0.0")
+def _advance_main(tag_origin, home):
+    """Push a new commit to origin's main (the clone does not have it yet)."""
+    work2 = tag_origin.work.parent / "adv"
+    origin = tag_origin.work.parent / "origin.git"
+    _git(["clone", "-q", str(origin), str(work2)], tag_origin.work.parent, home)
+    (work2 / "next.txt").write_text("next\n")
+    _git(["add", "-A"], work2, home)
+    _git(["commit", "-q", "-m", "next"], work2, home)
+    _git(["push", "-q", "origin", "main"], work2, home)
+
+
+def test_the_check_leaves_the_checkout_branches_and_local_tags_alone(tag_origin, home):
+    _advance_main(tag_origin, home)
+    tag_origin.on_main("v98.0.0")  # on the NEW main commit, which the clone has never fetched
     work = tag_origin.work
-    head = _git(["rev-parse", "HEAD"], work, home).stdout
-    status = _git(["status", "--porcelain"], work, home).stdout
-    _upgrade(tag_origin, home)
-    assert _git(["rev-parse", "HEAD"], work, home).stdout == head
-    assert _git(["status", "--porcelain"], work, home).stdout == status
-    assert _git(["tag", "--list"], work, home).stdout.strip() == ""  # no local tag was created
+    (work / "scratch.txt").write_text("my local file\n")
+    before = {k: _git(a, work, home).stdout for k, a in {
+        "head": ["rev-parse", "HEAD"], "status": ["status", "--porcelain"],
+        "branches": ["for-each-ref", "refs/heads"], "tags": ["tag", "--list"]}.items()}
+    r = _upgrade(tag_origin, home)
+    assert "v98.0.0" in r.stdout, r.stdout + r.stderr  # the check really ran its fetches and approved the tag
+    after = {k: _git(a, work, home).stdout for k, a in {
+        "head": ["rev-parse", "HEAD"], "status": ["status", "--porcelain"],
+        "branches": ["for-each-ref", "refs/heads"], "tags": ["tag", "--list"]}.items()}
+    assert after == before and before["tags"].strip() == ""
+    assert (work / "scratch.txt").read_text() == "my local file\n"
+
+
+def test_a_tag_mapping_in_the_remote_config_does_not_create_local_tags(tag_origin, home):
+    tag_origin.on_main("v98.0.0")
+    _git(["config", "--add", "remote.origin.fetch", "+refs/tags/*:refs/tags/*"], tag_origin.work, home)
+    r = _upgrade(tag_origin, home)
+    assert "v98.0.0" in r.stdout
+    assert _git(["tag", "--list"], tag_origin.work, home).stdout.strip() == ""
+
+
+def test_auto_update_stays_silent_when_every_newer_tag_is_off_main(tag_origin, home):
+    tag_origin.off_main("v99.0.0")
+    # --auto-update looks in ~/.valor/repo; point it at the clone
+    (home / ".valor").mkdir(parents=True, exist_ok=True)
+    (home / ".valor" / "repo").symlink_to(tag_origin.work)
+    r = sh(["--auto-update"], home, script=tag_origin.work / "install.sh")
+    assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
+
+
+def test_auto_update_names_a_valid_release(tag_origin, home):
+    tag_origin.on_main("v98.0.0")
+    tag_origin.off_main("v99.0.0")
+    (home / ".valor").mkdir(parents=True, exist_ok=True)
+    (home / ".valor" / "repo").symlink_to(tag_origin.work)
+    r = sh(["--auto-update"], home, script=tag_origin.work / "install.sh")
+    assert "v98.0.0" in r.stdout and "v99.0.0" not in r.stdout and r.stderr == ""
+
+
+def test_the_agent_rule_defers_the_update_check_to_install_sh():
+    rule = (REPO / "rules" / "valor-agent.md").read_text()
+    block = rule.split("**Update check (notify-only):**", 1)[1].split("## Behavior Rules", 1)[0]
+    assert "install.sh --auto-update" in block
+    assert "ls-remote" not in block and "releases API" not in block
 
 
 def test_an_unreachable_origin_offers_nothing_and_does_not_fail(tag_origin, home):
