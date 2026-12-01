@@ -69,6 +69,23 @@ def latest_release_tag(lines: Iterable[str]) -> Optional[str]:
     return best_tag
 
 
+def release_tags_newer_than(installed: str, lines: Iterable[str]) -> list:
+    """All release tags strictly newer than *installed*, newest first (every tag
+    when *installed* is unparseable). The install script walks this list and offers
+    the first tag whose commit is on origin/main."""
+    installed_key = _version_key(installed)
+    found = {}
+    for line in lines:
+        tag = _normalize(line)
+        m = _RELEASE_RE.match(tag)
+        if not m:
+            continue
+        key = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if installed_key is None or key > installed_key:
+            found[tag] = key
+    return sorted(found, key=lambda t: found[t], reverse=True)
+
+
 def _version_key(text: Optional[str]):
     """Parse a bare or ``v``-prefixed ``X.Y.Z`` into a comparable tuple, or
     ``None`` when it is not an exact release version (e.g. ``"unknown"``)."""
@@ -108,7 +125,17 @@ def main(argv=None) -> int:
         help="Notify mode: print the latest tag only when it is strictly newer "
         "than this installed version; otherwise print nothing.",
     )
+    parser.add_argument(
+        "--candidates",
+        action="store_true",
+        help="With --installed: print every release tag newer than it, newest "
+        "first, one per line (for a caller that must vet each one).",
+    )
     args = parser.parse_args(argv)
+    if args.candidates:
+        for tag in release_tags_newer_than(args.installed or "unknown", sys.stdin):
+            print(tag)
+        return 0
     if args.installed is not None:
         tag = update_available(args.installed, sys.stdin)
     else:
