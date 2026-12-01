@@ -537,15 +537,17 @@ def test_the_landing_excerpt_shows_the_captures_whole_confirmation_line_and_no_p
     assert footnote == "Recorded output from the demo profile."  # no version or date on the page
 
 
-def test_code_spans_keep_their_asterisks_and_the_start_marker_needs_a_boundary():
+def test_an_excerpt_line_with_a_code_span_is_refused_and_the_start_marker_needs_a_boundary():
     bt = _builder("bt6")
     entries = [{"id": "c", "command": "/valor-x",
                 "output": "### Files\n- touches `src/*.py` and `tests/*.py` *(both)*"}]
     spec = {"capture": "c", "blocks": [("Files", "list", ["touches `src/*.py` and `tests/*.py` *(both)*"])],
             "footnote": "f"}
-    out = bt.render_excerpt("x", spec, entries)
-    assert "<code>src/*.py</code>" in out and "<code>tests/*.py</code>" in out and "(both)" in out
-    assert "*(both)*" not in out
+    with pytest.raises(SystemExit, match="code span"):
+        bt.render_excerpt("x", spec, entries)
+    spec_line = {"capture": "c", "blocks": [("", "line", ["**A:** `x`"])], "footnote": "f"}
+    with pytest.raises(SystemExit):
+        bt.render_excerpt("x", spec_line, entries)
     page = (SITE / "index.html").read_text().replace("excerpt:hero-briefing:start", "excerpt:hero-briefing:started", 1)
     with pytest.raises(SystemExit):
         bt.apply_excerpts(page, bt.build()["entries"])

@@ -280,6 +280,11 @@ def render_excerpt(name: str, spec: dict, entries: list[dict]) -> str:
         if heading and heading not in headings:
             sys.exit(f"excerpt {name}: capture {spec['capture']!r} has no heading {heading!r}")
         for ln in picked:
+            if "`" in ln:
+                # Inline code is not rendered here: showing it would mean guessing how
+                # markdown pairs backticks and stars. Pick a line without it.
+                sys.exit(f"excerpt {name}: this line has a code span, which the excerpt does not "
+                         f"render; pick another line: {ln!r}")
             if _source(ln) not in available:
                 sys.exit(f"excerpt {name}: this line is not in capture {spec['capture']!r}: {ln!r}")
         if heading:
@@ -300,13 +305,13 @@ def render_excerpt(name: str, spec: dict, entries: list[dict]) -> str:
 def apply_excerpts(index_text: str, entries: list[dict]) -> str:
     """Rewrite each `<!-- excerpt:NAME:start --> ... <!-- excerpt:NAME:end -->` block."""
     for name, spec in EXCERPTS.items():
-        starts = len(re.findall(rf"<!-- excerpt:{re.escape(name)}:start(?=[\s>])[^>]*-->", index_text))
+        starts = len(re.findall(rf"<!-- excerpt:{re.escape(name)}:start(?=[\s>-])[^>]*-->", index_text))
         ends = index_text.count(f"<!-- excerpt:{name}:end -->")
         if starts != 1 or ends != 1:
             sys.exit(f"website/index.html must have exactly one start and one end marker for "
                      f"{name!r} (found {starts} and {ends})")
         pattern = re.compile(
-            rf"(<!-- excerpt:{re.escape(name)}:start(?=[\s>])[^>]*-->\n)(.*?)(?:\s*)(<!-- excerpt:{re.escape(name)}:end -->)", re.S)
+            rf"(<!-- excerpt:{re.escape(name)}:start(?=[\s>-])[^>]*-->\n)(.*?)(?:\s*)(<!-- excerpt:{re.escape(name)}:end -->)", re.S)
         if not pattern.search(index_text):
             sys.exit(f"website/index.html: the {name!r} end marker comes before its start marker")
         body = render_excerpt(name, spec, entries)
