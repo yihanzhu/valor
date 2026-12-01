@@ -4,6 +4,7 @@ phrase: valor quiet
 label: Turn the coaching off
 act: Setup
 blurb: Three words to silence it. The point is that it's easy to refuse.
+captured_with: 0.17.0 6e92c7d1
 ---
 Coaching off for this conversation. I'll keep working normally and stop adding footers.
 

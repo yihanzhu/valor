@@ -4,6 +4,7 @@ phrase: what happens if the reviewer gets one wrong?
 label: Ask about the gate
 act: A week
 blurb: The quiz is all-or-nothing on purpose — and it can't approve anything for you.
+captured_with: 0.17.0 6e92c7d1
 ---
 They don't pass. The gate wants all six, not a majority.
 

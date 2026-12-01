@@ -4,6 +4,7 @@ phrase: why is the refund fix first?
 label: Push back on the ranking
 act: A day
 blurb: The ranking is arguable, so it shows its reasoning and lets you overrule it.
+captured_with: 0.17.0 6e92c7d1
 ---
 Three inputs put it there, in this order:
 

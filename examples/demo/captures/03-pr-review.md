@@ -4,6 +4,7 @@ phrase: help me review PR #418
 label: PR review coach
 act: A day
 blurb: Architecture, blast radius, test gaps — and the tone of your own review comments.
+captured_with: 0.17.0 3b8b4015
 ---
 ## Review — #418 payments: jittered exponential backoff for provider retries
 

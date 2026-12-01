@@ -4,6 +4,7 @@ phrase: start my day
 label: Morning briefing
 act: A day
 blurb: Ranks the day against this week's goals and your dependency rules, then fits it to the calendar's real gaps.
+captured_with: 0.18.0 58ee41f6
 ---
 ## Valor Morning Briefing -- Thursday, 2026-08-13
 *Focus: Checkout reliability (sync 14:00) — off-focus hidden.*

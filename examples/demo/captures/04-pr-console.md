@@ -5,6 +5,7 @@ label: PR review console
 act: A week
 blurb: Turns the diff into a zoomable C4 walkthrough plus a quiz whose answers are verified against the diff.
 console: pr-console.html
+captured_with: 0.17.0 c47910df
 ---
 Building the review console for #418 (example-org/checkout-service).
 

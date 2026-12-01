@@ -4,6 +4,7 @@ phrase: wrap up
 label: Evening wrap-up
 act: A day
 blurb: Reconstructs the day, verifies every carried item against its source, and captures what happened in meetings.
+captured_with: 0.17.0 9a1a753a
 ---
 ## Valor Evening Wrap-up — Thursday, 2026-08-13
 

@@ -4,6 +4,7 @@ phrase: what does my evidence look like?
 label: Look at the local store
 act: A day
 blurb: The whole product surface is one SQLite file and some plain text under ~/.valor.
+captured_with: 0.17.0 6e92c7d1
 ---
     $ python3 ~/.valor/evidence_cli.py stats
 

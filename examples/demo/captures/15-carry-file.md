@@ -4,6 +4,7 @@ phrase: show me the carry-forward file
 label: Read the handoff it wrote
 act: A day
 blurb: Tomorrow-you gets a file that can be picked up cold, not a memory of today.
+captured_with: 0.17.0 6e92c7d1
 ---
     $ cat ~/.valor/carry-forward/carry-forward-2026-08-13.md
 

@@ -4,6 +4,7 @@ phrase: what if I don't have Jira?
 label: Ask what's required
 act: Setup
 blurb: Every integration is optional and independently switchable. Sections skip; nothing breaks.
+captured_with: 0.17.0 6e92c7d1
 ---
 Then the briefing skips the ticket section and works from everything else — your PR queue, your
 calendar, yesterday's carry-forward, and your evidence history. Nothing errors, and nothing nags you

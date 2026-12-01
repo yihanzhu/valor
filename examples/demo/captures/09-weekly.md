@@ -4,6 +4,7 @@ phrase: reflect on my week
 label: Weekly reflection
 act: A week
 blurb: A competency breakdown that names the real gap instead of flattering you.
+captured_with: 0.17.0 a003869d
 ---
 ## Valor Weekly Reflection — Week of 2026-08-10
 

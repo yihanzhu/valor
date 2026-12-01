@@ -52,8 +52,16 @@ The content is real Valor output rather than mock-ups, from two sources:
   diagram and take the quiz. Regenerate it by re-running `assemble.py` after any
   template change.
 
-The landing page's feature panels are trimmed excerpts of the same transcripts.
-If you re-capture, re-check those excerpts too — nothing enforces the trim.
+The landing page's "real output" excerpt is generated, not typed: `EXCERPTS` in
+`build_transcripts.py` names a capture and the exact lines to show (a line that is
+not in the capture fails the build), and the builder rewrites the block between the
+`excerpt:...:start/end` markers in `index.html`. `--check` (run by CI) covers it.
+
+Each capture records what it was made with (`captured_with: <version> <hash>` in
+its front matter: the hash covers the command file and `rules/valor-agent.md`).
+The builder lists captures whose hash no longer matches the current command and
+rule as a report; it never fails on staleness. After re-capturing, update the
+`captured_with` line.
 
 ## Local preview
 

@@ -4,6 +4,7 @@ phrase: prep for 1:1
 label: 1:1 prep
 act: A week
 blurb: Drafted in your own 1:1 doc's format, with anything chronically stuck escalated instead of re-listed.
+captured_with: 0.17.0 0dd23cee
 ---
 Your doc keeps a pinned block, then one dated entry per week: Goals this week, Progress, Blockers,
 Asks, Feedback — plain lines, no bold. Here is next week's entry in that shape, ready to paste.
