@@ -109,30 +109,95 @@ def test_stale_captures_are_reported_but_never_fail_the_build(transcripts, capsy
     assert bt.stale_captures(current) == []
 
 
-def test_landing_excerpt_is_generated_from_a_capture_and_in_sync():
-    """The 'real output' excerpt on the landing page is built from verbatim capture lines."""
-    import subprocess
-    import sys
+def _builder(name):
+    import importlib.util
 
-    r = subprocess.run([sys.executable, str(REPO / "examples" / "demo" / "build_transcripts.py"), "--check"],
-                       capture_output=True, text=True, cwd=REPO)
-    assert r.returncode == 0, r.stdout + r.stderr
-    page = (SITE / "index.html").read_text()
-    assert "excerpt:hero-briefing:start" in page and "excerpt:hero-briefing:end" in page
+    spec = importlib.util.spec_from_file_location(name, REPO / "examples" / "demo" / "build_transcripts.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_builder(monkeypatch, bt, *args):
+    monkeypatch.setattr(sys, "argv", ["build_transcripts.py", *args])
+    return bt.main()
+
+
+def test_landing_excerpt_is_generated_from_a_capture_and_check_covers_it(tmp_path, monkeypatch, capsys):
+    bt = _builder("bt_sync")
+    assert _run_builder(monkeypatch, bt, "--check") == 0
+    # a hand edit of the generated excerpt makes --check fail (and the JSON alone does not hide it)
+    page = tmp_path / "index.html"
+    page.write_text((SITE / "index.html").read_text().replace("Priorities</h4>", "Suggested priorities</h4>", 1))
+    monkeypatch.setattr(bt, "INDEX", page)
+    capsys.readouterr()
+    assert _run_builder(monkeypatch, bt, "--check") == 1
+    assert "excerpt" in capsys.readouterr().out
+
+
+def test_the_cli_prints_the_stale_report_and_still_exits_zero(monkeypatch, capsys):
+    bt = _builder("bt_stale")
+    monkeypatch.setattr(bt, "stale_captures", lambda entries: ["briefing (recorded with 0.0.1 deadbeef)"])
+    assert _run_builder(monkeypatch, bt, "--check") == 0
+    out = capsys.readouterr().out
+    assert "stale captures" in out and "briefing (recorded with 0.0.1 deadbeef)" in out
 
 
 def test_an_excerpt_line_that_is_not_in_its_capture_fails_the_build():
-    import importlib.util
+    bt = _builder("bt2")
+    entries = [{"id": "briefing", "command": "/valor-briefing",
+                "output": "### Priorities\n1. A real #check_out line\n### Schedule\n- 10:30 *(deep)*"}]
 
-    spec = importlib.util.spec_from_file_location("bt2", REPO / "examples" / "demo" / "build_transcripts.py")
-    bt = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bt)
-    entries = [{"id": "briefing", "command": "/valor-briefing", "output": "### Priorities\n1. A real line"}]
-    spec_ok = {"capture": "briefing", "blocks": [("Priorities", "list", ["A real line"])], "footnote": "f"}
-    assert "A real line" in bt.render_excerpt("x", spec_ok, entries)
-    spec_bad = {"capture": "briefing", "blocks": [("Priorities", "list", ["A made-up line"])], "footnote": "f"}
+    def spec(blocks):
+        return {"capture": "briefing", "blocks": blocks, "footnote": "f"}
+
+    ok = bt.render_excerpt("x", spec([("Priorities", "list", ["A real #check_out line"])]), entries)
+    assert "A real #check_out line" in ok  # literal underscores survive
+    for bad in (
+        [("Priorities", "list", ["A made-up line"])],
+        [("Priorities", "list", ["A real #checkout line"])],      # one character off
+        [("Calendar", "list", ["A real #check_out line"])],       # heading the capture does not have
+        [("Schedule", "list", ["10:30 (deep)"])],                  # emphasis marks must match too
+    ):
+        with pytest.raises(SystemExit):
+            bt.render_excerpt("x", spec(bad), entries)
+    assert "<li>10:30 (deep)</li>" in bt.render_excerpt("x", spec([("Schedule", "list", ["10:30 *(deep)*"])]), entries)
+
+
+def test_the_excerpt_markers_must_be_exactly_one_pair_in_order():
+    bt = _builder("bt3")
+    page = (SITE / "index.html").read_text()
+    data = bt.build()["entries"]
+    start = "<!-- excerpt:hero-briefing:start"
+    end = "<!-- excerpt:hero-briefing:end -->"
+    assert bt.apply_excerpts(page, data) == page  # the committed page is in sync
+    for broken in (page + "\n" + page[page.index(start):page.index(end) + len(end)],   # a second pair
+                   page.replace(start, "<!-- nothing:start", 1),                         # no start
+                   page.replace(end, "", 1)):                                            # no end
+        with pytest.raises(SystemExit):
+            bt.apply_excerpts(broken, data)
+
+
+def test_content_hash_ignores_line_endings(tmp_path, monkeypatch):
+    bt = _builder("bt4")
+    base = bt.content_hash("/valor-briefing")
+    fake = tmp_path / "repo"
+    (fake / "commands").mkdir(parents=True)
+    (fake / "rules").mkdir()
+    (fake / "commands" / "briefing.md").write_bytes((REPO / "commands" / "briefing.md").read_bytes().replace(b"\n", b"\r\n"))
+    (fake / "rules" / "valor-agent.md").write_bytes((REPO / "rules" / "valor-agent.md").read_bytes().replace(b"\n", b"\r\n"))
+    monkeypatch.setattr(bt, "REPO", fake)
+    assert bt.content_hash("/valor-briefing") == base
+
+
+def test_a_capture_without_provenance_fails_the_build(tmp_path):
+    bt = _builder("bt5")
+    f = tmp_path / "99-x.md"
+    f.write_text("id: x\ncommand: /valor-x\nphrase: p\nlabel: l\nact: A day\nblurb: b\n---\nsome output\n")
     with pytest.raises(SystemExit):
-        bt.render_excerpt("x", spec_bad, entries)
+        bt.parse(f)
+    f.write_text(f.read_text().replace("blurb: b", "blurb: b\ncaptured_with: 0.1.0 abcd1234"))
+    assert bt.parse(f)["captured_with"] == {"version": "0.1.0", "hash": "abcd1234"}
 
 
 # --- the page ------------------------------------------------------------
@@ -454,12 +519,15 @@ def test_console_code_nodes_anchor_into_their_diff():
 
 
 def test_the_landing_excerpt_shows_the_captures_whole_confirmation_line_and_no_provenance():
+    import html as htmllib
+    import re
+
     page = (SITE / "index.html").read_text()
     block = page.split("excerpt:hero-briefing:start", 1)[1].split("excerpt:hero-briefing:end", 1)[0]
     capture = (REPO / "examples" / "demo" / "captures" / "01-briefing.md").read_text()
     line = next(ln for ln in capture.splitlines() if ln.startswith("**Needs confirmation:**"))
-    sentence = line.split("** ", 1)[1]
-    assert "<strong>Needs confirmation:</strong>" in block
-    assert sentence.replace("&", "&amp;") in block  # the whole sentence, verbatim
-    assert "Recorded output from the demo profile.</p>" in block
-    assert "with v" not in block and "2026-" not in block  # provenance lives in the captures
+    paragraph = next(p for p in re.findall(r"<p>(.*?)</p>", block, re.S) if "<strong>Needs confirmation:" in p)
+    visible = htmllib.unescape(re.sub(r"<[^>]+>", "", paragraph))
+    assert visible == line.replace("**", "")  # the whole line, label and sentence, verbatim
+    footnote = re.search(r'<p class="footnote">(.*?)</p>', block, re.S).group(1)
+    assert footnote == "Recorded output from the demo profile."  # no version or date on the page

@@ -178,7 +178,8 @@ def content_hash(command: str) -> str:
     if m and (REPO / "commands" / f"{m.group(1)}.md").exists():
         parts.append((REPO / "commands" / f"{m.group(1)}.md").read_bytes())
     parts.append((REPO / "rules" / "valor-agent.md").read_bytes())
-    return hashlib.sha1(b"".join(parts)).hexdigest()[:8]
+    # LF only: git may check files out with CRLF, and the stamps were made from LF blobs.
+    return hashlib.sha1(b"".join(p.replace(b"\r\n", b"\n") for p in parts)).hexdigest()[:8]
 
 
 def stale_captures(entries: list[dict]) -> list[str]:
@@ -218,13 +219,24 @@ EXCERPTS = {
     },
 }
 
-_MARK = r"[*_]"
 _CODE_RE = re.compile(r"(#\d+|PROJ-\d+|\d\d:\d\d–\d\d:\d\d|docs/[\w./-]+)")
+_LIST_MARKER_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+")
 
 
-def _plain(line: str) -> str:
-    line = re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", line.strip())
-    return re.sub(_MARK, "", line).strip()
+def _source(line: str) -> str:
+    """A capture line as written, minus its list marker. A line shown on the page
+    must equal one of these EXACTLY (emphasis marks and underscores included)."""
+    return _LIST_MARKER_RE.sub("", line.strip()).strip()
+
+
+def _heading_text(line: str) -> str | None:
+    m = re.match(r"^#{1,6}\s+(.*?)\s*$", line.strip())
+    return m.group(1) if m else None
+
+
+def _unemph(text: str) -> str:
+    """Drop markdown emphasis pairs (*x*, **x**) for display. Literal * or _ stay."""
+    return re.sub(r"(\*{1,2})(\S(?:.*?\S)?)\1", r"\2", text)
 
 
 def _inline(text: str) -> str:
@@ -233,13 +245,13 @@ def _inline(text: str) -> str:
 
 
 def _inline_bold(text: str) -> str:
-    """A capture line shown whole: **label** becomes <strong>, backticks-free codes as usual."""
+    """A capture line shown whole: **label** becomes <strong>; the rest as usual."""
     out, last = [], 0
     for m in re.finditer(r"\*\*(.+?)\*\*", text):
-        out.append(_inline(text[last:m.start()]))
+        out.append(_inline(_unemph(text[last:m.start()])))
         out.append(f"<strong>{_inline(m.group(1))}</strong>")
         last = m.end()
-    out.append(_inline(text[last:]))
+    out.append(_inline(_unemph(text[last:])))
     return "".join(out)
 
 
@@ -247,37 +259,43 @@ def render_excerpt(name: str, spec: dict, entries: list[dict]) -> str:
     entry = next((e for e in entries if e["id"] == spec["capture"]), None)
     if entry is None:
         sys.exit(f"excerpt {name}: no capture {spec['capture']!r}")
-    available = {_plain(ln) for ln in entry["output"].splitlines()}
+    lines = entry["output"].splitlines()
+    available = {_source(ln) for ln in lines}
+    headings = {h for h in (_heading_text(ln) for ln in lines) if h}
     out = []
-    for heading, kind, lines in spec["blocks"]:
-        for ln in lines:
-            if _plain(ln) not in available:
+    for heading, kind, picked in spec["blocks"]:
+        if heading and heading not in headings:
+            sys.exit(f"excerpt {name}: capture {spec['capture']!r} has no heading {heading!r}")
+        for ln in picked:
+            if _source(ln) not in available:
                 sys.exit(f"excerpt {name}: this line is not in capture {spec['capture']!r}: {ln!r}")
         if heading:
             out.append(f"                    <h4>{html.escape(heading)}</h4>")
         if kind == "line":
-            out += [f"                    <p>{_inline_bold(re.sub(r'^\\s*(?:[-*]|\\d+\\.)\\s+', '', ln.strip()))}</p>"
-                    for ln in lines]
+            out += [f"                    <p>{_inline_bold(_source(ln))}</p>" for ln in picked]
         elif kind == "list":
             out.append("                    <ul>")
-            out += [f"                      <li>{_inline(_plain(ln))}</li>" for ln in lines]
+            out += [f"                      <li>{_inline(_unemph(_source(ln)))}</li>" for ln in picked]
             out.append("                    </ul>")
         else:
-            out += [f"                    <p>{_inline(_plain(ln.split(':', 1)[1] if ln.startswith('**') else ln))}</p>"
-                    for ln in lines]
+            sys.exit(f"excerpt {name}: unknown block kind {kind!r}")
         out.append("")
-    note = spec["footnote"]
-    out.append(f'                    <p class="footnote">{html.escape(note)}</p>')
+    out.append(f'                    <p class="footnote">{html.escape(spec["footnote"])}</p>')
     return "\n".join(out) + "\n"
 
 
 def apply_excerpts(index_text: str, entries: list[dict]) -> str:
     """Rewrite each `<!-- excerpt:NAME:start --> ... <!-- excerpt:NAME:end -->` block."""
     for name, spec in EXCERPTS.items():
+        starts = len(re.findall(rf"<!-- excerpt:{re.escape(name)}:start[^>]*-->", index_text))
+        ends = index_text.count(f"<!-- excerpt:{name}:end -->")
+        if starts != 1 or ends != 1:
+            sys.exit(f"website/index.html must have exactly one start and one end marker for "
+                     f"{name!r} (found {starts} and {ends})")
         pattern = re.compile(
             rf"(<!-- excerpt:{re.escape(name)}:start[^>]*-->\n)(.*?)(?:\s*)(<!-- excerpt:{re.escape(name)}:end -->)", re.S)
         if not pattern.search(index_text):
-            sys.exit(f"website/index.html has no excerpt markers for {name!r}")
+            sys.exit(f"website/index.html: the {name!r} end marker comes before its start marker")
         body = render_excerpt(name, spec, entries)
         index_text = pattern.sub(lambda m: m.group(1) + body.rstrip("\n") + "\n                    " + m.group(3), index_text, count=1)
     return index_text
@@ -306,11 +324,11 @@ def parse(path: Path) -> dict:
         sys.exit(f"{path.name}: act {entry['act']!r} is not one of {list(ACT_ORDER)}")
 
     cw = entry.pop("captured_with", "")
-    if cw:
-        parts = cw.split()
-        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{8}", parts[1]):
-            sys.exit(f"{path.name}: captured_with must be '<version> <8-hex hash>', got {cw!r}")
-        entry["captured_with"] = {"version": parts[0], "hash": parts[1]}
+    parts = cw.split()
+    if len(parts) != 2 or not re.fullmatch(r"\d+\.\d+\.\d+", parts[0]) or not re.fullmatch(r"[0-9a-f]{8}", parts[1]):
+        sys.exit(f"{path.name}: front matter needs 'captured_with: <X.Y.Z> <8-hex hash>' "
+                 f"(the version and content hash the capture was recorded with), got {cw!r}")
+    entry["captured_with"] = {"version": parts[0], "hash": parts[1]}
     entry["output"] = body.rstrip("\n")
     if not entry["output"].strip():
         sys.exit(f"{path.name}: no output captured")
