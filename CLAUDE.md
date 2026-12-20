@@ -29,7 +29,9 @@ but treat the rule above as primary; don't rely on the net:
   `.hygiene/denylist.local` (copy from `.hygiene/denylist.example`).
 - **CI (required to merge):** the `hygiene` job scans tracked files and
   `hygiene-pr` scans the PR title+body, both reading the `HYGIENE_DENYLIST`
-  secret.
+  secret and run with `--require-denylist`: a run where the secret is empty
+  (a fork PR, or Dependabot without its own copy of the secret) **fails**
+  instead of passing on the generic rules alone.
 
 If a flagged string is a genuine placeholder/fixture, add a `hygiene:ignore`
 comment on that line. Never bypass the hook with `--no-verify` for real terms.
